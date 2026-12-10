@@ -11,6 +11,7 @@ import Data.Maybe (isNothing)
 import InferenceInput qualified
 import Invar.History qualified as History
 import Invar.History.Initial qualified as Initial
+import Invar.History.Rescore qualified as Rescore
 import Invar.History.Trace qualified as Trace
 import Invar.Policy qualified as Policy
 import Invar.Workload qualified as Workload
@@ -81,7 +82,10 @@ load fields = do
         Just "uniform" -> Right History.Uniform
         Just "roles" -> Right History.Roles
         _ -> Left "Expected explicit --profile-mode unreported, uniform or roles"
-    let declared = History.Declaration {History.training = training, History.randomProfile = random, History.initialSource = source, History.profileMode = mode, History.finalRequest = finalRequest, History.finalBinding = finalBinding, History.finalExit = finalExit}
+    rescores <- case O.optional fields "rescores" of
+        Nothing -> pure []
+        Just path -> Bytes.readFile path >>= either die pure . Rescore.manifest path
+    let declared = History.Declaration {History.training = training, History.randomProfile = random, History.initialSource = source, History.profileMode = mode, History.finalRequest = finalRequest, History.finalBinding = finalBinding, History.finalExit = finalExit, History.rescores = rescores}
     pure (declared, finalOutput)
 
 names :: [OptDescr (String, String)] -> [String]
@@ -146,7 +150,7 @@ options :: [OptDescr (String, String)]
 options = inputOptions ++ NativeCodec.options
 
 inputOptions :: [OptDescr (String, String)]
-inputOptions = traceOptions ++ InferenceInput.optionsWith "final-" ++ initialInputOptions ++ O.descriptions [("run", "Output directory of a run of the event runtime; its journal declares the training arguments and workload, which replace the training log options"), ("reference", "Fixed reference adapter file"), ("profile-mode", "unreported, uniform across all processes, or roles with complete profiles uniform within inference, learning and shared owners separately"), ("final-log", "Complete independent final inference stdout"), ("final-exit-code", "Independently observed final inference process exit status")]
+inputOptions = traceOptions ++ InferenceInput.optionsWith "final-" ++ initialInputOptions ++ O.descriptions [("run", "Output directory of a run of the event runtime; its journal declares the training arguments and workload, which replace the training log options"), ("reference", "Fixed reference adapter file"), ("profile-mode", "unreported, uniform across all processes, or roles with complete profiles uniform within inference, learning and shared owners separately"), ("final-log", "Complete independent final inference stdout"), ("final-exit-code", "Independently observed final inference process exit status"), ("rescores", "Optional manifest of engine scores of rollouts under their update's starting weights, made with invar score --source-generation")]
 
 initialInputOptions :: [OptDescr (String, String)]
 initialInputOptions = O.descriptions [("rng-profile", "torch (default) or native mlx"), ("cuda-rng-vectors", "Declared CUDA RNG vector count in initial and successor learners"), ("initial-source", "provided or initializer"), ("initial-log", "Complete actual initializer stdout"), ("initial-exit-code", "Independently observed initializer process exit status"), ("initial-seed", "Declared initializer seed")]
