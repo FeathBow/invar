@@ -25,6 +25,7 @@ module Invar.Score (
     probabilityWords,
     logRatio,
     fullVocabulary,
+    measurement,
     fact,
     loadFact,
     describe,
@@ -208,6 +209,9 @@ logRatio (Report _ _ body _ _) = Output.logRatio body
 
 fullVocabulary :: Report -> Maybe S.Distribution
 fullVocabulary (Report _ _ body _ _) = Output.fullVocabulary body
+
+measurement :: Report -> Maybe Object
+measurement (Report _ _ body _ _) = Output.measurement body
 
 loadFact :: Report -> L.Fact
 loadFact (Report _ value _ _ _) = value

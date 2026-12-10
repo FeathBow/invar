@@ -6,17 +6,13 @@ import Check qualified
 import Control.Exception (SomeException, displayException, try)
 import Control.Monad (unless)
 import Crypto.Hash.SHA256 qualified as SHA256
-import Data.Aeson (Result (..), Value (..), encode, fromJSON, object, toJSON, (.=))
-import Data.Aeson.KeyMap qualified as Fields
+import Data.Aeson (Value (..), encode, object, toJSON, (.=))
 import Data.Bifunctor (first)
 import Data.ByteString qualified as Bytes
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Foldable (toList)
 import Data.List (genericLength, mapAccumL)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (fromMaybe)
-import Data.Text qualified as Text
-import Data.Text.Encoding qualified as TextBytes
 import Envelope (Problem (..), command, refuse, succeed)
 import Envelope qualified
 import GHC.Clock (getMonotonicTime)
@@ -33,6 +29,7 @@ import Invar.Score.Worker qualified as ScoreWorker
 import Invar.Spec.Invocation qualified as V
 import Invar.Transcript qualified as Transcript
 import Invar.Use qualified as U
+import Invar.Use.Collection qualified as Collection
 import Invar.Use.Execution qualified as E
 import Invar.Use.Prepare qualified as Prepare
 import Invar.Worker qualified as Worker
@@ -138,7 +135,7 @@ artifacts contract plan = do
     pure (python ++ cache ++ reference ++ candidate ++ scorers)
   where
     scorer (name, selected) = do
-        let at field = "execution:collection.scorers." ++ pathName name ++ "." ++ field
+        let at field = "execution:collection.scorers." ++ Collection.name name ++ "." ++ field
             described = case name of N.Reference -> U.referenceImplementation contract; N.Candidate -> U.candidateImplementation contract
         worker <- file (at "worker") (E.scorerWorker selected)
         configuration <- file (at "configuration") (E.scorerConfiguration selected)
@@ -150,7 +147,7 @@ artifacts contract plan = do
                 ++ adapter
                 ++ case identity of
                     Left found -> [Problem "artifact-invalid" (at "adapter") ("The adapter could not be read: " ++ found)]
-                    Right actual -> [Problem "artifact-invalid" (at "adapter") ("The adapter's identity " ++ actual ++ " differs from the " ++ pathName name ++ " policy's adapter " ++ Policy.adapter described) | actual /= Policy.adapter described]
+                    Right actual -> [Problem "artifact-invalid" (at "adapter") ("The adapter's identity " ++ actual ++ " differs from the " ++ Collection.name name ++ " policy's adapter " ++ Policy.adapter described) | actual /= Policy.adapter described]
             )
     file at path = (\found -> [Problem "artifact-missing" at (path ++ " does not exist") | not found]) <$> doesFileExist path
     directory at path = (\found -> [Problem "artifact-missing" at (path ++ " is not a directory") | not found]) <$> doesDirectoryExist path
@@ -209,33 +206,6 @@ logPath group = "logs" </> (label group ++ ".jsonl")
 
 callsPath :: Group -> FilePath
 callsPath group = "logs" </> (label group ++ "-calls.json")
-
-data MemoryReading = MemoryReading
-    { memoryMetric :: String
-    , memoryScope :: String
-    , memoryStage :: Maybe String
-    , memoryHost :: Maybe String
-    , memoryPid :: Maybe Integer
-    , memoryDevice :: Maybe String
-    , memoryBytes :: Integer
-    }
-    deriving (Eq, Show)
-
-data Collected = Collected
-    { collectedKind :: String
-    , collectedInput :: U.Input
-    , collectedPath :: N.Side
-    , collectedTarget :: N.Side
-    , collectedSteps :: [Natural]
-    , collectedBinding :: V.Binding
-    , collectedLog :: FilePath
-    , collectedExit :: Int
-    , collectedSourceLog :: String
-    , collectedTargetPolicy :: Policy.Description
-    , collectedLogDigest :: String
-    , collectedSeconds :: Double
-    , collectedMemory :: [MemoryReading]
-    }
 
 execute :: FilePath -> FilePath -> Execution.Execution -> [Group] -> IO ([Value], Map.Map (U.Key, N.Side) Inference.Report)
 execute executable output plan = go [] Map.empty
@@ -317,117 +287,74 @@ checked group (callBytes, logBytes) status = do
         unless (reported == policy group) (Left (Problem "identity-mismatch" (located group) ("The worker reported " ++ show reported ++ " for " ++ named ++ ", not the contract's " ++ sideName group ++ " policy")))
         pure report
 
-pathName :: N.Side -> String
-pathName N.Reference = "reference"
-pathName N.Candidate = "candidate"
-
-data CollectionSpec = CollectionSpec
-    { specKind :: String
-    , specInput :: U.Input
-    , specPath :: N.Side
-    , specTarget :: N.Side
-    , specSteps :: [Natural]
-    , specCall :: Natural
-    }
-
-collectionSpecs :: U.UseContract -> Execution.Execution -> Natural -> [CollectionSpec]
-collectionSpecs contract plan firstCall = zipWith assign [firstCall ..] specs
-  where
-    inputs = toList (U.declaredInputs (U.declaredDomain contract))
-    specs =
-        [CollectionSpec "score" input path (otherSide path) [] 0 | path <- E.scorePaths (Execution.collection plan), input <- inputs]
-            ++ [CollectionSpec "probe" input (E.probePath probe) target (E.probeSteps probe) 0 | probe <- E.probes (Execution.collection plan), input <- inputs, target <- [N.Reference, N.Candidate]]
-    assign call spec = spec {specCall = call}
-    otherSide N.Reference = N.Candidate
-    otherSide N.Candidate = N.Reference
-
 collectionStart :: [Group] -> Natural
 collectionStart planned = case concatMap members planned of
     [] -> 0
     values -> maximum (map snd values) + 1
 
-collect :: FilePath -> U.UseContract -> Execution.Execution -> Map.Map (U.Key, N.Side) Inference.Report -> [Value] -> IO (Either Problem [Collected])
-collect output contract plan reports records = loop [] records specs
+kindName :: Collection.Kind -> String
+kindName Collection.Score = "score"
+kindName Collection.Probe = "probe"
+
+collect :: FilePath -> U.UseContract -> Execution.Execution -> Map.Map (U.Key, N.Side) Inference.Report -> [Value] -> IO (Either Problem [Collection.Collected])
+collect output contract plan reports records = loop [] records (Collection.calls contract (Execution.collection plan) (collectionStart (groups contract plan)))
   where
-    planned = groups contract plan
-    specs = collectionSpecs contract plan (collectionStart planned)
-    loop :: [Collected] -> [Value] -> [CollectionSpec] -> IO (Either Problem [Collected])
+    loop :: [Collection.Collected] -> [Value] -> [Collection.Call] -> IO (Either Problem [Collection.Collected])
     loop done _ [] = pure (Right (reverse done))
-    loop done kept (spec : rest) = do
-        (outcome, record) <- once spec
+    loop done kept (selected : rest) = do
+        (outcome, record) <- once selected
         let kept' = kept ++ [record]
         Lazy.writeFile (output </> "records.json") (encode kept')
         case outcome of
             Left problem -> pure (Left problem)
             Right collected -> loop (collected : done) kept' rest
-    once spec = do
-        case Map.lookup (U.inputKey (specInput spec), specPath spec) reports of
-            Nothing -> pure (Left (Problem "execution-failed" "execution:collection" ("No admitted inference for " ++ show (U.inputKey (specInput spec)) ++ " and the " ++ pathName (specPath spec) ++ " path")), collectionRecord spec Nothing Nothing Nothing Nothing Nothing)
-            Just admitted -> do
-                let sourceLog = Inference.logDigest admitted
-                    targetPolicy = case specTarget spec of N.Reference -> U.referenceImplementation contract; N.Candidate -> U.candidateImplementation contract
-                    target = Score.Target (Policy.bindings targetPolicy) (Just targetPolicy)
-                    scorer = Map.lookup (specTarget spec) (E.scorers (Execution.collection plan))
-                case scorer of
-                    Nothing -> pure (Left (Problem "execution-failed" "execution:collection" ("No scorer for the " ++ pathName (specTarget spec) ++ " implementation")), collectionRecord spec Nothing (Just sourceLog) (Just targetPolicy) Nothing Nothing)
-                    Just selected -> case Score.prepare (Inference.source admitted) target of
-                        Left problem -> pure (Left (Problem "execution-failed" "execution:collection" (show problem)), collectionRecord spec Nothing (Just sourceLog) (Just targetPolicy) Nothing Nothing)
-                        Right basePlan -> case if specKind spec == "probe" then Score.withProbe (specSteps spec) basePlan else Right basePlan of
-                            Left problem -> pure (Left (Problem "execution-failed" "execution:collection" (show problem)), collectionRecord spec Nothing (Just sourceLog) (Just targetPolicy) Nothing Nothing)
-                            Right plannedScore -> case Score.bind (V.ordinal (specCall spec)) plannedScore of
-                                Left problem -> pure (Left (Problem "execution-failed" "execution:collection" (show problem)), collectionRecord spec Nothing (Just sourceLog) (Just targetPolicy) Nothing Nothing)
-                                Right call -> do
-                                    let worker = Worker.Worker (Execution.python plan) (E.scorerWorker selected) (Execution.cache plan) (E.scorerAdapter selected) [] (Just (E.scorerConfiguration selected))
-                                        scoreLog = collectionLog spec
-                                    started <- getMonotonicTime
-                                    returned <- withBinaryFile (output </> scoreLog) WriteMode $ \handle -> ScoreWorker.run worker (Transcript.file handle) call
-                                    finished <- getMonotonicTime
-                                    logDigest <- readLog (output </> scoreLog)
-                                    let seconds = realToFrac (finished - started)
-                                        logRecord = collectionRecord spec (either (Just . exitCode) (const (Just 0)) returned) (Just sourceLog) (Just targetPolicy) logDigest (Just seconds)
-                                    case returned of
-                                        Left failure -> pure (Left (Problem "execution-failed" (collectionAt spec) (show failure ++ "; see " ++ (output </> scoreLog))), logRecord)
-                                        Right report ->
-                                            let collected =
-                                                    Collected
-                                                        { collectedKind = specKind spec
-                                                        , collectedInput = specInput spec
-                                                        , collectedPath = specPath spec
-                                                        , collectedTarget = specTarget spec
-                                                        , collectedSteps = specSteps spec
-                                                        , collectedBinding = V.ordinal (specCall spec)
-                                                        , collectedLog = scoreLog
-                                                        , collectedExit = 0
-                                                        , collectedSourceLog = sourceLog
-                                                        , collectedTargetPolicy = targetPolicy
-                                                        , collectedLogDigest = fromMaybe "" logDigest
-                                                        , collectedSeconds = seconds
-                                                        , collectedMemory = memoryReadings report
-                                                        }
-                                             in pure (Right collected, logRecord)
-    collectionLog spec = "logs/collection-" ++ show (specCall spec) ++ ".jsonl"
-    collectionAt spec = "execution:collection." ++ specKind spec ++ "(" ++ show (U.inputKey (specInput spec)) ++ ")"
-    readLog path = doesFileExist path >>= \found -> if found then Just . digest <$> Bytes.readFile path else pure Nothing
+    once selected = case Map.lookup (U.inputKey (Collection.input selected), Collection.path selected) reports of
+        Nothing -> pure (Left (Problem "execution-failed" "execution:collection" ("No admitted inference for " ++ show (U.inputKey (Collection.input selected)) ++ " and the " ++ Collection.name (Collection.path selected) ++ " path")), collectionRecord selected Nothing Nothing Nothing Nothing Nothing)
+        Just admitted -> do
+            let sourceLog = Inference.logDigest admitted
+                targetPolicy = case Collection.target selected of N.Reference -> U.referenceImplementation contract; N.Candidate -> U.candidateImplementation contract
+                target = Score.Target (Policy.bindings targetPolicy) (Just targetPolicy)
+                probed planned = if Collection.kind selected == Collection.Probe then Score.withProbe (Collection.steps selected) planned else Right planned
+                unstarted problem = pure (Left (Problem "execution-failed" "execution:collection" problem), collectionRecord selected Nothing (Just sourceLog) (Just targetPolicy) Nothing Nothing)
+            case Map.lookup (Collection.target selected) (E.scorers (Execution.collection plan)) of
+                Nothing -> unstarted ("No scorer for the " ++ Collection.name (Collection.target selected) ++ " implementation")
+                Just scorer -> case Score.prepare (Inference.source admitted) target >>= probed >>= Score.bind (Collection.binding selected) of
+                    Left problem -> unstarted (show problem)
+                    Right call -> do
+                        let worker = Worker.Worker (Execution.python plan) (E.scorerWorker scorer) (Execution.cache plan) (E.scorerAdapter scorer) [] (Just (E.scorerConfiguration scorer))
+                            scoreLog = Collection.file selected
+                        started <- getMonotonicTime
+                        returned <- withBinaryFile (output </> scoreLog) WriteMode $ \handle -> ScoreWorker.run worker (Transcript.file handle) call
+                        finished <- getMonotonicTime
+                        logDigest <- digest <$> Bytes.readFile (output </> scoreLog)
+                        let seconds = realToFrac (finished - started)
+                            logRecord = collectionRecord selected (Just (either exitCode (const 0) returned)) (Just sourceLog) (Just targetPolicy) (Just logDigest) (Just seconds)
+                        pure $ case returned of
+                            Left failure -> (Left (Problem "execution-failed" (collectionAt selected) (show failure ++ "; see " ++ (output </> scoreLog))), logRecord)
+                            Right report -> (Right (Collection.Collected selected seconds (Score.measurement report)), logRecord)
+    collectionAt selected = "execution:collection." ++ kindName (Collection.kind selected) ++ "(" ++ show (U.inputKey (Collection.input selected)) ++ ")"
     exitCode (ScoreWorker.WorkerExit (ExitFailure code)) = code
     exitCode (ScoreWorker.WorkerExit ExitSuccess) = 0
     exitCode _ = 1
 
-collectionRecord :: CollectionSpec -> Maybe Int -> Maybe String -> Maybe Policy.Description -> Maybe String -> Maybe Double -> Value
-collectionRecord spec status sourceLog targetPolicy logDigest seconds =
+collectionRecord :: Collection.Call -> Maybe Int -> Maybe String -> Maybe Policy.Description -> Maybe String -> Maybe Double -> Value
+collectionRecord selected status sourceLog targetPolicy logDigest seconds =
     object
-        [ "kind" .= specKind spec
-        , "input" .= object ["cohort" .= U.cohort (U.inputKey (specInput spec)), "task" .= U.task (U.inputKey (specInput spec))]
-        , "path" .= pathName (specPath spec)
-        , "target" .= pathName (specTarget spec)
-        , "steps" .= specSteps spec
-        , "call" .= specCall spec
-        , "log" .= ("logs/collection-" ++ show (specCall spec) ++ ".jsonl")
+        [ "kind" .= kindName (Collection.kind selected)
+        , "input" .= object ["cohort" .= U.cohort key, "task" .= U.task key]
+        , "path" .= Collection.name (Collection.path selected)
+        , "target" .= Collection.name (Collection.target selected)
+        , "steps" .= Collection.steps selected
+        , "call" .= Collection.number selected
+        , "log" .= Collection.file selected
         , "source_log" .= sourceLog
         , "target_policy" .= fmap policyValue targetPolicy
         , "log_sha256" .= logDigest
         , "seconds" .= seconds
         , "exit_code" .= fmap show status
         ]
+  where
+    key = U.inputKey (Collection.input selected)
 
 policyValue :: Policy.Description -> Value
 policyValue described =
@@ -440,97 +367,46 @@ policyValue described =
         , "assembly" .= Policy.assembly described
         ]
 
-memoryReadings :: Score.Report -> [MemoryReading]
-memoryReadings report = case Score.describe report of
-    Object top -> case Fields.lookup "observation" top of
-        Just (Object observation) -> case Fields.lookup "measurements" observation of
-            Just (Array measurements) -> concatMap measured measurements
-            _ -> []
-        _ -> []
-    _ -> []
-  where
-    measured (Object fields) =
-        let stage = stringField "stage" fields
-         in case Fields.lookup "peak_active" fields >>= number of
-                Just value -> [MemoryReading "peak_active" "mlx device allocator" stage Nothing Nothing (Just "mlx") value]
-                Nothing -> case Fields.lookup "workers" fields of
-                    Just (Array workers) -> concatMap worker workers
-                    _ -> []
-    measured _ = []
-    worker (Object fields) =
-        let stage = stringField "stage" fields
-            scope = fromMaybe "torch.cuda worker device allocator" (stringField "scope" fields)
-            host = stringField "host" fields
-            pid = Fields.lookup "pid" fields >>= number
-            device = stringField "device" fields
-         in case numberField "peak_reserved" fields of
-                Just value -> [MemoryReading "peak_reserved" scope stage host pid device value]
-                Nothing -> []
-    worker _ = []
-    stringField name fields = case Fields.lookup name fields of
-        Just (String text) -> Just (Text.unpack text)
-        _ -> Nothing
-    numberField name fields = Fields.lookup name fields >>= number
-    number value = case (fromJSON value :: Result Integer) of
-        Success found -> Just found
-        _ -> Nothing
-
-costOf :: Double -> FilePath -> [Group] -> [Collected] -> IO Value
+costOf :: Double -> FilePath -> [Group] -> [Collection.Collected] -> IO Value
 costOf wall output planned collected = do
     records <- Bytes.readFile (output </> "records.json")
     logs <- listDirectory (output </> "logs")
-    logBytes <- sum <$> traverse (\name -> getFileSize (output </> "logs" </> name)) logs
-    let memories = [(value, reading) | value <- collected, reading <- collectedMemory value]
-        best = case memories of [] -> Nothing; initial : rest -> Just (foldl larger initial rest)
-        peak = maybe Null (toJSON . memoryBytes . snd) best
-        metric = maybe Null (String . Text.pack . memoryMetric . snd) best
-        scope = maybe Null (String . Text.pack . memoryScope . snd) best
-        stage = maybe Null (maybe Null (String . Text.pack) . memoryStage . snd) best
-        memoryStatus = if null memories then ("unmeasured" :: String) else "probe-interval-max"
+    logBytes <- sum <$> traverse (\entry -> getFileSize (output </> "logs" </> entry)) logs
     pure
         ( object
             [ "inference_calls" .= sum [length (members group) | group <- planned]
-            , "score_calls" .= length [value | value <- collected, collectedKind value == "score"]
-            , "probe_calls" .= length [value | value <- collected, collectedKind value == "probe"]
+            , "score_calls" .= counted Collection.Score
+            , "probe_calls" .= counted Collection.Probe
             , "wall_seconds" .= wall
             , "records_bytes" .= Bytes.length records
             , "logs_bytes" .= logBytes
-            , "peak_probe_device_allocator_bytes" .= peak
-            , "memory_metric" .= metric
-            , "memory_scope" .= scope
-            , "memory_stage" .= stage
-            , "memory_status" .= memoryStatus
-            , "memory_measurements"
-                .= [ object
-                        [ "call" .= callOf (collectedBinding value)
-                        , "path" .= pathName (collectedPath value)
-                        , "target" .= pathName (collectedTarget value)
-                        , "metric" .= memoryMetric reading
-                        , "scope" .= memoryScope reading
-                        , "stage" .= memoryStage reading
-                        , "host" .= memoryHost reading
-                        , "pid" .= memoryPid reading
-                        , "device" .= memoryDevice reading
-                        , "bytes" .= memoryBytes reading
-                        ]
-                   | (value, reading) <- memories
-                   ]
-            , "calls" .= [object ["kind" .= collectedKind value, "call" .= callOf (collectedBinding value), "seconds" .= collectedSeconds value] | value <- collected]
+            , "measurements" .= Collection.measurements collected
+            , "calls" .= [object ["kind" .= kindName (Collection.kind selected), "call" .= Collection.number selected, "seconds" .= seconds] | Collection.Collected selected seconds _ <- collected]
             ]
         )
   where
-    larger left right = if memoryBytes (snd left) >= memoryBytes (snd right) then left else right
-    callOf (V.Binding (V.CallId call) _ _) = call
+    counted selected = length [() | value <- collected, Collection.kind (Collection.call value) == selected]
 
 describeCollection :: U.UseContract -> Execution.Execution -> [Group] -> Value
 describeCollection contract plan planned =
     object
-        [ "scores" .= map pathName (E.scorePaths collection)
-        , "probes" .= [object ["path" .= pathName (E.probePath probe), "steps" .= E.probeSteps probe] | probe <- E.probes collection]
-        , "calls" .= [object ["kind" .= specKind spec, "input" .= object ["cohort" .= U.cohort (U.inputKey (specInput spec)), "task" .= U.task (U.inputKey (specInput spec))], "path" .= pathName (specPath spec), "target" .= pathName (specTarget spec), "steps" .= specSteps spec, "call" .= specCall spec, "scorer" .= fmap scorerValue (Map.lookup (specTarget spec) (E.scorers collection))] | spec <- collectionSpecs contract plan (collectionStart planned)]
+        [ "scores" .= map Collection.name (E.scorePaths collection)
+        , "probes" .= [object ["path" .= Collection.name (E.probePath probe), "steps" .= E.probeSteps probe] | probe <- E.probes collection]
+        , "calls" .= map planned' (Collection.calls contract collection (collectionStart planned))
         ]
   where
     collection = Execution.collection plan
+    planned' selected =
+        let key = U.inputKey (Collection.input selected)
+         in object
+                [ "kind" .= kindName (Collection.kind selected)
+                , "input" .= object ["cohort" .= U.cohort key, "task" .= U.task key]
+                , "path" .= Collection.name (Collection.path selected)
+                , "target" .= Collection.name (Collection.target selected)
+                , "steps" .= Collection.steps selected
+                , "call" .= Collection.number selected
+                , "scorer" .= fmap scorerValue (Map.lookup (Collection.target selected) (E.scorers collection))
+                ]
     scorerValue selected =
         object
             [ "backend" .= E.scorerBackend selected
@@ -565,7 +441,7 @@ describe group =
         , "log" .= logPath group
         ]
 
-rows :: U.UseContract -> Execution.Execution -> [Group] -> [Collected] -> [Value]
+rows :: U.UseContract -> Execution.Execution -> [Group] -> [Collection.Collected] -> [Value]
 rows contract plan planned collected =
     [ encodeRow (U.inputKey input) (paired input) [executed ("repeats[" ++ show index ++ "]") input | index <- [0 .. length (Execution.repeats plan) - 1]]
     | input <- toList (U.declaredInputs (U.declaredDomain contract))
@@ -574,36 +450,9 @@ rows contract plan planned collected =
     placed = Map.fromList [((schedule group, sideName group, U.inputKey input), (group, call)) | group <- planned, (input, call) <- members group]
     lookupRun scheduled owner input = placed Map.! (scheduled, owner, U.inputKey input)
     record (group, call) input = request (policy group) input call ++ [("log", logPath group), ("calls", callsPath group), ("exit-code", "0")]
-    paired input = flags ([("reference-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "reference" input) input] ++ [("candidate-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "candidate" input) input] ++ scoreFlags input ++ probeFlags input)
+    paired input = flags ([("reference-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "reference" input) input] ++ [("candidate-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "candidate" input) input] ++ Collection.arguments collected (U.inputKey input))
     executed scheduled input = flags (record (lookupRun scheduled "candidate" input) input)
     encodeRow key pairedFlags repeats = toJSON (U.cohort key, U.task key, pairedFlags, repeats)
-    collectedFor input = [value | value <- collected, U.inputKey (collectedInput value) == U.inputKey input]
-    scoreFlags input = concat [scoreFlag value | value <- collectedFor input, collectedKind value == "score"]
-    scoreFlag value =
-        let prefix = case collectedPath value of
-                N.Reference -> "reference-score-"
-                N.Candidate -> "candidate-score-"
-            V.Binding (V.CallId call) (V.AttemptId attempt) (V.Instance instance') = collectedBinding value
-         in [ (prefix ++ "log", collectedLog value)
-            , (prefix ++ "exit-code", show (collectedExit value))
-            , (prefix ++ "call", show call)
-            , (prefix ++ "attempt", show attempt)
-            , (prefix ++ "instance", show instance')
-            ]
-    probeFlags input = case [value | value <- collectedFor input, collectedKind value == "probe"] of
-        [] -> []
-        values -> [("probe-set", Text.unpack (TextBytes.decodeUtf8 (Lazy.toStrict (encode (probeValue values)))))]
-    probeValue values =
-        [ object ["path" .= pathName path, "steps" .= collectedSteps value, "reference" .= endpoint N.Reference, "candidate" .= endpoint N.Candidate]
-        | (path, value) <- Map.toList (Map.fromList [(collectedPath value, value) | value <- values])
-        , let endpoint target = maybe Null endpointValue (findTarget path target values)
-        ]
-    endpointValue value =
-        let V.Binding (V.CallId call) (V.AttemptId attempt) (V.Instance instance') = collectedBinding value
-         in object ["log" .= collectedLog value, "exit-code" .= show (collectedExit value), "call" .= call, "attempt" .= attempt, "instance" .= instance']
-    findTarget path target values = case [value | value <- values, collectedPath value == path, collectedTarget value == target] of
-        [value] -> Just value
-        _ -> Nothing
 
 digest :: Bytes.ByteString -> String
 digest = Artifact.hex . SHA256.hash
