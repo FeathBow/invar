@@ -115,6 +115,7 @@ admitted = do
     field "strength" (Score.describe result) === String "finite_full_vocabulary_observation"
     field "use_admission" (Score.describe result) === String "not_evaluated"
     field "observation" (Score.describe result) === field "observation" (last events)
+    fmap Object (Score.measurement result) === Just (metric "cross_score")
     (_, permit) <- evalEither (Score.authorize Load.empty call (wire (take 2 events)))
     checked <- evalEither (Score.observe permit (wire events))
     checked === result
@@ -179,6 +180,7 @@ nativeSupport = do
         finite = Scores.changeObservation (change "log_probability_bits" (toJSON [0xc2f00000, 0xbf000000 :: Word32])) zero
     result <- evalEither (Score.admit call 0 (wire finite))
     Score.logRatio result === Score.Finite (479 / 4)
+    fmap Object (Score.measurement result) === Just (finite !! 3)
     field "strength" (Score.describe result) === String "finite_full_vocabulary_observation"
     field "use_admission" (Score.describe result) === String "not_evaluated"
     (_, permit) <- evalEither (Score.authorize Load.empty call (wire (take 2 finite)))

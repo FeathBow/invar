@@ -32,8 +32,10 @@ module Invar.Paths (
     describeObserved,
     describeObservation,
     UpdateObservations (..),
+    Rescore (..),
     fromUpdate,
     fromSamples,
+    rescored,
     provenanceName,
     measure,
     measureAll,
@@ -94,7 +96,7 @@ newtype ImplementationId = ImplementationId ByteString
 data Role = Proximal | Current | Reference
     deriving (Eq, Show)
 
-data Provenance = Rollout Natural Text | Learner Natural Natural Text Role
+data Provenance = Rollout Natural Text | Learner Natural Natural Text Role | Rescored Natural Text
     deriving (Eq, Show)
 
 data UpdateObservations = UpdateObservations
@@ -226,11 +228,13 @@ executionValue source = object ["call" .= executionCall source, "attempt" .= exe
 provenanceValue :: Provenance -> Value
 provenanceValue (Rollout version name) = object ["kind" .= ("rollout" :: Text), "version" .= version, "sample" .= name]
 provenanceValue (Learner update step name role) = object ["kind" .= ("learner" :: Text), "update" .= update, "step" .= step, "sample" .= name, "role" .= roleText role]
+provenanceValue (Rescored update name) = object ["kind" .= ("rescore" :: Text), "update" .= update, "sample" .= name]
 
 provenanceName :: Observation -> Text
 provenanceName observation = case provenance observation of
     Rollout _ name -> name
     Learner _ _ name _ -> name
+    Rescored _ name -> name
 
 roleText :: Role -> Text
 roleText Proximal = "proximal"
@@ -317,6 +321,24 @@ fromSamples learnerIdentity engineIdentity report probabilities engineExecutions
         proximalOf (pair, _, _) = [pair]
         referencesOf (_, pairs, _) = pairs
         currentsOf (_, _, pairs) = pairs
+
+data Rescore = Rescore {rescoreSample :: Text, rescorePolicy :: Policy.Description, rescoreWords :: [Word32], rescoreExecution :: Execution}
+    deriving (Eq, Show)
+
+rescored :: [Rescore] -> UpdateObservations -> Either String UpdateObservations
+rescored scores observations = do
+    unless (Map.size byName == length scores) (Left "A sample is rescored more than once")
+    unless (all (`elem` map (provenanceName . snd) (proximal observations)) (Map.keys byName)) (Left "A rescore names a sample outside the update")
+    replaced <- traverse replace (proximal observations)
+    pure observations {proximal = replaced}
+  where
+    byName = Map.fromList [(rescoreSample score, score) | score <- scores]
+    replace (learner, engine) = case (Map.lookup (provenanceName engine) byName, provenance learner) of
+        (Nothing, _) -> Right (learner, engine)
+        (Just score, Learner update _ name _)
+            | adapter (forward engine) == adapter (forward learner) -> Left "A rescore names a sample whose rollout already ran on the update's starting weights"
+            | otherwise -> Right (learner, engine {forward = (forward engine) {adapter = adapter (forward learner)}, implementationPolicy = Just (rescorePolicy score), words = rescoreWords score, execution = rescoreExecution score, provenance = Rescored update name})
+        _ -> Left "A rescored pair has no learner provenance"
 
 reportExecution :: Report.Report -> Either String Execution
 reportExecution report = do

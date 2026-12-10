@@ -32,7 +32,7 @@ import Numeric.Natural (Natural)
 
 data Input = Input {source :: Inference.Source, target :: Infer.Request, inspection :: ByteString, materialization :: Policy.Description, coordinates :: Tokenizer.Coordinates, probeSteps :: [Natural], measurements :: [Object]}
 
-data Body = Body {probabilityWords :: [Word32], logRatio :: LogRatio, fullVocabulary :: Maybe S.Distribution, observation :: Value}
+data Body = Body {probabilityWords :: [Word32], logRatio :: LogRatio, fullVocabulary :: Maybe S.Distribution, measurement :: Maybe Object, observation :: Value}
     deriving (Eq, Show)
 
 observe :: Input -> Value -> Either String Body
@@ -65,15 +65,16 @@ parse inputs value fields = do
     let ratio = case sequence values of
             Nothing -> PositiveInfinity
             Just finite -> Finite (sum (zipWith (\p q -> toRational p - q) (Result.behavior original) finite))
-    vectors <-
+    (vectors, measured) <-
         if full
             then do
                 equals fields "source_inspection" (decodeUtf8 (inspection inputs))
                 equals fields "measurements" (map Object (measurements inputs))
-                Resources.observe relation (measurements inputs)
-                Just <$> (fields .: "full_vocabulary" >>= Probe.observe relation (Tokenizer.output (coordinates inputs)) (probeSteps inputs, zip response encoded))
-            else pure Nothing
-    pure (Body encoded ratio vectors value)
+                measured <- Resources.observe relation (measurements inputs)
+                distribution <- fields .: "full_vocabulary" >>= Probe.observe relation (Tokenizer.output (coordinates inputs)) (probeSteps inputs, zip response encoded)
+                pure (Just distribution, Just measured)
+            else pure (Nothing, Nothing)
+    pure (Body encoded ratio vectors measured value)
 
 equals :: (Eq a, FromJSON a) => Object -> Key -> a -> Parser ()
 equals fields key expected = do

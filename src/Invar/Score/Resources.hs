@@ -9,13 +9,14 @@ import Data.Set qualified as Set
 import Invar.Json qualified as Json
 import Invar.Score.Probe (Relation (..))
 
-observe :: Relation -> [Object] -> Parser ()
+observe :: Relation -> [Object] -> Parser Object
 observe relation records = do
     scored <- filterM (\fields -> (== ("cross_score" :: String)) <$> fields .: "stage") records
     case scored of
-        [fields] -> case relation of
-            LogOfMass -> mlx fields
-            SeparateLogSoftmax -> native fields
+        [fields] ->
+            fields <$ case relation of
+                LogOfMass -> mlx fields
+                SeparateLogSoftmax -> native fields
         _ -> fail "Expected exactly one native probe cost measurement"
 
 duration :: Object -> Parser ()

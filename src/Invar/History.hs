@@ -9,7 +9,7 @@ import Data.Aeson.KeyMap qualified as Fields
 import Data.Aeson.Types (parseEither)
 import Data.ByteString (ByteString)
 import Data.ByteString.Char8 qualified as Bytes
-import Data.List (genericLength, nub)
+import Data.List (genericLength, nub, zip4)
 import Data.Map.Strict qualified as Map
 import Data.Text (Text)
 import Invar.History.Artifacts qualified as Artifacts
@@ -19,6 +19,7 @@ import Invar.History.Initial qualified as Initial
 import Invar.History.Profile (Profiles (..))
 import Invar.History.Profile qualified as Profile
 import Invar.History.Publication qualified as Publication
+import Invar.History.Rescore qualified as Rescore
 import Invar.History.Runtime qualified as Runtime
 import Invar.History.Schedule qualified as Schedule
 import Invar.History.Trace qualified as Trace
@@ -63,6 +64,7 @@ data Declaration = Declaration
     , finalRequest :: Infer.Request
     , finalBinding :: V.Binding
     , finalExit :: Int
+    , rescores :: [Rescore.Entry]
     }
 
 data Checked = Checked
@@ -106,14 +108,16 @@ admit decoder declared finalOutput = do
         initialDiagnostics = Initial.diagnostics admittedInitial
     File.withFile (referenceOf source) $ \file -> Adapter.verify (Learn.reference settings) file >> Adapter.matches schema file
     expectedRng <- either invalid pure (rng initial)
-    observed <- traverse (generation (schema, expectedRng)) (zip (drop 1 (scanl (+) 0 (map optimizerSteps selected))) selected)
+    unless (all ((`elem` [1 .. genericLength selected]) . Rescore.generation) (rescores declared)) (invalid "A rescore names a generation outside the history")
+    let cohorts = [names | (names, _, _) <- Workload.shapeCycles (workloadOf source)]
+    observed <- traverse (generation (schema, expectedRng)) (zip4 [1 ..] cohorts (drop 1 (scanl (+) 0 (map optimizerSteps selected))) selected)
     finalDiagnostics <- metadata (selected, initialDiagnostics ++ loaded) final finalOutput
     profiles <- either invalid pure (profileSummary declared trainingProfiles (initialDiagnostics, finalDiagnostics))
     pure (Checked declared source initial observed final finalDiagnostics initialDiagnostics profiles admittedInitial)
   where
-    generation (schema, expectedRng) (expected, selected) = do
+    generation (schema, expectedRng) (index, names, expected, selected) = do
         published <- Publication.observe selected
-        (observed, state, gradients, observations) <- Artifacts.successor (decoder, schema) (expected, selected) published
+        (observed, state, gradients, observations) <- Artifacts.successor (decoder, schema) (expected, selected) published (names, [entry | entry <- rescores declared, Rescore.generation entry == index])
         actualRng <- either invalid pure (rng observed)
         unless (actualRng == expectedRng) (invalid "Successor RNG vector inventory differs from the complete initial state")
         pure (Generation selected observed state gradients observations)

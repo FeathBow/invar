@@ -5,12 +5,18 @@ module Invar.History.Artifacts (initial, successor) where
 import Control.Monad (unless)
 import Data.Aeson (Value, object, withObject, (.=))
 import Data.Aeson.Types (parseEither)
+import Data.Bifunctor qualified as Bifunctor
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as Bytes
+import Data.List (elemIndex)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Maybe (listToMaybe)
 import Data.Text (Text)
 import Invar.History.Cohort qualified as Cohort
 import Invar.History.Generation qualified as Generation
 import Invar.History.Publication qualified as Publication
+import Invar.History.Rescore qualified as Rescore
 import Invar.Infer.Observation qualified as Inference
 import Invar.Infer.Trajectory qualified as Trajectory
 import Invar.Json qualified as Json
@@ -38,8 +44,8 @@ initial decoder (settings, path) = do
     summary <- stateSummary (State.initialChecked observed) (State.initialSteps observed)
     pure (State.initialSchema observed, object ["checkpoint" .= path, "policy" .= Learn.policy settings, "learner" .= Learn.learner settings, "tokenizer" .= Learn.tokenizer settings, "base" .= Learn.base settings, "assembly" .= Learn.assembly settings, "state" .= summary], observed)
 
-successor :: (Codec.Decoder, Map Text [Integer]) -> (Integer, Generation.Generation) -> Publication.Observed -> IO (Value, State.Observed, Gradient.Observed, Paths.UpdateObservations)
-successor (decoder, schema) (expected, generation) published = do
+successor :: (Codec.Decoder, Map Text [Integer]) -> (Integer, Generation.Generation) -> Publication.Observed -> ([String], [Rescore.Entry]) -> IO (Value, State.Observed, Gradient.Observed, Paths.UpdateObservations)
+successor (decoder, schema) (expected, generation) published (names, entries) = do
     let path = Publication.directory published
         report = Cohort.update (Generation.cohort generation)
     parameters <- either invalid pure (Adapter.parameters schema)
@@ -58,13 +64,23 @@ successor (decoder, schema) (expected, generation) published = do
     currentStates <- either invalid pure (Generation.currents generation)
     let engineSide = Paths.Side (Policy.model description) (Policy.revision description) (Policy.tokenizer description) (Policy.base description) (Policy.assembly description)
     engineExecutions <- either invalid pure (executions probabilities (Cohort.inferences (Generation.cohort generation)))
-    observations <- either invalid pure (Paths.fromSamples learnerSide engineSide report probabilities engineExecutions currentStates)
+    sampled <- either invalid pure (Paths.fromSamples learnerSide engineSide report probabilities engineExecutions currentStates)
+    logs <- traverse (Bytes.readFile . Rescore.logPath) entries
+    scores <- either invalid pure (traverse (rescore engineSide (names, probabilities, Cohort.inferences (Generation.cohort generation)) sampled) (zip entries logs))
+    observations <- either invalid pure (Paths.rescored scores sampled)
     learnerGap <- either (invalid . show) pure (Paths.measureAll (Paths.proximal observations))
     referenceGap <- case Paths.references observations of
         [] -> pure Nothing
         pairs -> Just <$> either (invalid . show) pure (Paths.measureAll pairs)
     let diagnostics = ["reference_engine" .= Paths.describeGap value | Just value <- [referenceGap]]
     pure (object (["publication" .= Publication.describe published, "state" .= observed, "gradients" .= gradients, "probabilities" .= map Probability.sampleObject probabilities, "learner_engine" .= Paths.describeGap learnerGap] ++ diagnostics), state', gradient, observations)
+
+rescore :: Paths.Side -> ([String], [Probability.Sample], [Inference.Report]) -> Paths.UpdateObservations -> (Rescore.Entry, ByteString) -> Either String Paths.Rescore
+rescore engine (names, samples, reports) observations (entry, encoded) = do
+    (sample, source) <- maybe (Left ("A rescore names a sample outside its generation: " ++ Rescore.sample entry)) Right (elemIndex (Rescore.sample entry) names >>= \position -> listToMaybe (drop position (zip samples reports)))
+    let label = Probability.sampleName sample
+    learner <- maybe (Left "A rescored sample has no proximal observation") Right (listToMaybe [observed | (observed, _) <- Paths.proximal observations, Paths.provenanceName observed == label])
+    Bifunctor.first (("Rescore of generation " ++ show (Rescore.generation entry) ++ " sample " ++ Rescore.sample entry ++ ": ") ++) (Rescore.admit engine (Paths.adapter (Paths.forward learner)) source label entry encoded)
 
 executions :: [Probability.Sample] -> [Inference.Report] -> Either String (Map Text Paths.Execution)
 executions samples reports = do
