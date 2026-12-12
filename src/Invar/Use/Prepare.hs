@@ -24,12 +24,12 @@ data UnitReport = UnitReport {inputCount :: Natural, unitCount :: Natural, seeds
 data Sampling = Finite | Hoeffding | Bernstein | Conditional
     deriving (Eq, Show)
 
-data Shape = Shape {measuredLoss :: Maybe Measurement.Method, sampling :: Maybe Sampling, numerical :: Bool, invariant :: Bool, paths :: Bool, scores :: Bool, probes :: Bool}
+data Shape = Shape {measuredLoss :: Maybe [Measurement.Binding], sampling :: Maybe Sampling, numerical :: Bool, invariant :: Bool, paths :: Bool, scores :: Bool, probes :: Bool}
 
 shape :: C.UseContract -> Shape
 shape contract =
     Shape
-        (C.lossRequirement criterion *> C.declaredMeasurement contract)
+        (Map.elems . Measurement.bindings . Measurement.specification <$> (C.lossRequirement criterion *> C.declaredMeasurement contract))
         (kind . C.standard <$> C.lossRequirement criterion)
         (not (null (C.numericalRequirements criterion)))
         (not (null (C.invarianceRequirements criterion)))
@@ -51,11 +51,10 @@ premisesFor declared = sort (nub (admission ++ measured ++ generated ++ path ++ 
   where
     admission = [C.RequirementsJustified, C.ContractFrozen, C.AcceptanceIsolation, C.SelectionControl]
     measured = case measuredLoss declared of
-        Just method ->
-            let bindings = Map.elems (Measurement.bindings (Measurement.specification method))
-             in [C.MeasurementMeaning, C.ExecutionAuthenticity]
-                    ++ [C.MeasurementInput | any observed bindings]
-                    ++ [C.ParameterMeaning | any parameter bindings]
+        Just bindings ->
+            [C.MeasurementMeaning, C.ExecutionAuthenticity]
+                ++ [C.MeasurementInput | any observed bindings]
+                ++ [C.ParameterMeaning | any parameter bindings]
         Nothing -> []
     generated = [premise | numerical declared || invariant declared, premise <- [C.ExecutionAuthenticity, C.SelectedBehavior, C.OwnCacheExecution]]
     path = [premise | paths declared, premise <- [C.PathAuthenticity, C.PathBehavior]]
