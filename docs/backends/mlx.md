@@ -33,16 +33,18 @@ The row independent profile fixes the shape every kernel sees in calls whose siz
 
 ## Numerics profiles
 
-`worker/mlx/numerics.py` defines two profiles. Each names the classes swapped in for the library's `nn.QuantizedLinear`, `LoRALinear` and `Qwen3NextAttention`, in place and without copying weights.
+`worker/mlx/numerics.py` defines two profiles. Each names the classes swapped in for the library's `nn.QuantizedLinear`, `nn.QuantizedEmbedding`, `LoRALinear` and `Qwen3NextAttention`, in place and without copying weights.
 
-| Profile | Projection | LoRA | Attention | Learning projection |
-| --- | --- | --- | --- | --- |
-| `native-library-arithmetic/v4` (stock) | `nn.QuantizedLinear` | `LoRALinear` | `Qwen3NextAttention` | same |
-| `independent-native-rows/v8` (primary) | `RowLinear` | `ColumnLoRALinear` | `QueryAttention` | `nn.QuantizedLinear` |
+| Profile | Projection | Embedding | LoRA | Attention | Learning projection |
+| --- | --- | --- | --- | --- | --- |
+| `native-library-arithmetic/v4` (stock) | `nn.QuantizedLinear` | `nn.QuantizedEmbedding` | `LoRALinear` | `Qwen3NextAttention` | same |
+| `independent-native-rows/v9` (primary) | `RowLinear` | `RowEmbedding` | `ColumnLoRALinear` | `QueryAttention` | `nn.QuantizedLinear`, `nn.QuantizedEmbedding` |
 
-The stock profile runs the library kernels and serves as the ordinary native baseline. The primary profile has three parts.
+The stock profile runs the library kernels and serves as the ordinary native baseline. The primary profile has four parts.
 
 `RowLinear` in `worker/mlx/projection.py` calls the library projection for 64 rows or more. Below 64 rows it pads with zeros to a multiple of 4, runs `mx.quantized_matmul` on a stack of 4 row blocks and discards the padded outputs. Every row below 64 meets the same kernel, so its output is the same for any row count, order or split.
+
+`RowEmbedding` applies the same blocks to the output head of a model that ties it to the embedding table. With `tie_word_embeddings` set, `mlx_lm` computes logits with the embedding's `as_linear` in place of an `lm_head`, and `RowEmbedding.as_linear` runs the 4 row blocks below 64 rows. Embedding lookups are unchanged.
 
 `ColumnLoRALinear` computes the adapter delta as matrix products over input columns. A single column is repeated to 2 and the extra output discarded, so single rows also use matrix arithmetic.
 
@@ -56,7 +58,7 @@ Both profiles also install the cache and recurrence corrections. `worker/mlx/cac
 
 `identities(loaded, role)` in `worker/mlx/model.py` computes four identities from the loaded model for the inference or the learning role: the digest of the FP32 LoRA tensors, the tokenizer operation digest, the base (format `invar-mlx-base/v1`, the model configuration and every parameter outside the adapter), and the assembly.
 
-The assembly is the SHA-256 of a description with format `invar-mlx-assembly/v3`: the layer count, the model class, each LoRA target's class, scale, shapes and quantization, and the numerics description from `Profile.observe(model, role)`. `observe` first checks the actual model: every projection, LoRA, attention, recurrence and cache module must have the class its profile selects, and every projection must be affine 4 bit with group 64. It then records the profile name, the module inventory, the block sizes and padding rules, the recurrence segment length, the `mlx` and `mlx-lm` versions, and the hashes of the files the role depends on, listed with their reasons in `worker/mlx/implementation.py`. The primary profile adds `projection_stock_rows: 64`, `attention_stock_queries: 64` and `prefill: "one request per prefill call"`; the stock profile carries none of these fields. The learning role adds the learning projection and where each probability role comes from.
+The assembly is the SHA-256 of a description with format `invar-mlx-assembly/v3`: the layer count, the model class, each LoRA target's class, scale, shapes and quantization, and the numerics description from `Profile.observe(model, role)`. `observe` first checks the actual model: every projection, embedding, LoRA, attention, recurrence and cache module must have the class its profile selects, and every projection and embedding must be affine 4 bit with group 64. It then records the profile name, the module inventory, the block sizes and padding rules, the recurrence segment length, the `mlx` and `mlx-lm` versions, and the hashes of the files the role depends on, listed with their reasons in `worker/mlx/implementation.py`. The primary profile adds `projection_stock_rows: 64`, `attention_stock_queries: 64` and `prefill: "one request per prefill call"`; the stock profile carries none of these fields. The learning role adds the learning projection and where each probability role comes from.
 
 Because the description comes from the installed modules, the two profiles share a base digest and have different assembly digests, and the inference and learning roles share a base digest and have different assembly digests. Initialization reports the inference identity in its `profile` record, since the checkpoint carries the learning identity, and the shared resident checks each inference group against the learner's saved successor with the inference assembly. The worker computes the identities when it activates a policy and again before each group reports consumption, and the core grants permission only when they match the plan.
 
@@ -68,7 +70,7 @@ Because the description comes from the installed modules, the two profiles share
 
 `worker/mlx/step.py` and `worker/mlx/learning.py` follow the step exchange in the [loop design](../design/loop.md). For each update the worker emits `loaded_learner`, emits `consumed` and waits for permission. Before the first optimizer step it reports the proximal words of the samples outside that step. In each step it takes the samples in the declared order, evaluates the learner graph at the rollout temperature, reports the current words and applies the objective and reward cotangents the core returns, accumulating both gradients. Each step ends with one AdamW step and an `applied` report. The probabilities, the first step's gradients and the successor checkpoint are written after the last step.
 
-With the primary profile, `learning` in `worker/mlx/training.py` switches `RowLinear` back to `nn.QuantizedLinear` for the learning computations and restores it afterwards, including on failure. Each learning call carries one complete trajectory, so its row count is fixed by that trajectory. `worker/mlx/backward.py` retains every decoder layer's input and evaluates one layer's VJP at a time. The VJP's own forward values are the proximal and current probabilities the learner reports.
+With the primary profile, `learning` in `worker/mlx/training.py` switches `RowLinear` back to `nn.QuantizedLinear` and `RowEmbedding` back to `nn.QuantizedEmbedding` for the learning computations and restores them afterwards, including on failure. Each learning call carries one complete trajectory, so its row count is fixed by that trajectory. `worker/mlx/backward.py` retains every decoder layer's input and evaluates one layer's VJP at a time. The VJP's own forward values are the proximal and current probabilities the learner reports.
 
 ## Checkpoints and RNG state
 

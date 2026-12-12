@@ -10,21 +10,33 @@ PHYSICAL_ROWS = 4
 SPLIT_ROWS = 64
 
 
+def blocked(module, value):
+    rows = value.reshape(-1, value.shape[-1])
+    count = rows.shape[0]
+    padding = -count % PHYSICAL_ROWS
+    if padding:
+        rows = mx.concatenate((rows, mx.zeros((padding, value.shape[-1]), dtype=rows.dtype)))
+    result = mx.quantized_matmul(rows.reshape(-1, PHYSICAL_ROWS, value.shape[-1]), module.weight[None],
+                                scales=module.scales[None], biases=module.biases[None],
+                                transpose=True, group_size=GROUP_SIZE, bits=BITS, mode=MODE)
+    return result.reshape(-1, module.weight.shape[0])[:count].reshape(*value.shape[:-1], module.weight.shape[0])
+
+
+def stock(value):
+    return value.size // value.shape[-1] >= SPLIT_ROWS
+
+
 class RowLinear(nn.QuantizedLinear):
     def __call__(self, value):
-        shape = value.shape
-        rows = value.reshape(-1, shape[-1])
-        count = rows.shape[0]
-        if count >= SPLIT_ROWS:
+        if stock(value):
             return super().__call__(value)
-        padding = -count % PHYSICAL_ROWS
-        if padding:
-            rows = mx.concatenate((rows, mx.zeros((padding, shape[-1]), dtype=rows.dtype)))
-        result = mx.quantized_matmul(rows.reshape(-1, PHYSICAL_ROWS, shape[-1]), self.weight[None],
-                                    scales=self.scales[None], biases=self.biases[None],
-                                    transpose=True, group_size=GROUP_SIZE, bits=BITS, mode=MODE)
-        result = result.reshape(-1, self.weight.shape[0])[:count].reshape(*shape[:-1], self.weight.shape[0])
+        result = blocked(self, value)
         return result + self.bias if "bias" in self else result
+
+
+class RowEmbedding(nn.QuantizedEmbedding):
+    def as_linear(self, value):
+        return super().as_linear(value) if stock(value) else blocked(self, value)
 
 
 class ColumnLoRALinear(LoRALinear):

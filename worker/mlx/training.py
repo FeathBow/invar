@@ -7,33 +7,34 @@ from worker.mlx.numerics import inventory, qualified
 from worker.mlx.temperature import tempered
 from worker.roles import PROBABILITIES
 
-LINEAR = {"independent-native-rows/v8": nn.QuantizedLinear}
+LIBRARY = {"independent-native-rows/v9": (nn.QuantizedLinear, nn.QuantizedEmbedding)}
 
 
 @contextmanager
 def learning(profile, model):
-    selected = LINEAR.get(profile.name)
-    if selected is None:
+    families = LIBRARY.get(profile.name)
+    if families is None:
         yield
         return
-    modules = tuple(inventory(model, nn.QuantizedLinear).values())
-    if not modules or any(type(module) is not profile.linear for module in modules):
+    installed = dict(profile.families())
+    modules = tuple((module, family, installed[family]) for family in families for module in inventory(model, family).values())
+    if not modules or any(type(module) is not selected for module, _, selected in modules):
         raise TypeError("Native learning requires its declared inference projection inventory")
     try:
-        for module in modules:
-            object.__setattr__(module, "__class__", selected)
+        for module, family, _ in modules:
+            object.__setattr__(module, "__class__", family)
         yield
-        if any(type(module) is not selected for module in modules):
+        if any(type(module) is not family for module, family, _ in modules):
             raise TypeError("Actual native learning projections changed inside their owned operation")
     finally:
-        for module in modules:
-            object.__setattr__(module, "__class__", profile.linear)
+        for module, _, selected in modules:
+            object.__setattr__(module, "__class__", selected)
 
 
 def description(profile):
-    selected = LINEAR.get(profile.name)
-    projection = {} if selected is None else {
-        "learning_projection": {"module": qualified(selected),
+    families = LIBRARY.get(profile.name)
+    projection = {} if families is None else {
+        "learning_projection": {"modules": [qualified(family) for family in families],
                                 "schedule": "one complete logical trajectory per native projection",
                                 "roles": ["objective_vjp", "reward_vjp"],
                                 "lifetime": "owned numerical operation; inference classes restored before state observation"}}
