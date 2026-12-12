@@ -54,7 +54,7 @@ collectionProblems :: C.UseContract -> Collection -> [CollectionProblem]
 collectionProblems contract collection = scoreProblems ++ probeProblems ++ scorerProblems
   where
     requirements = C.numericalRequirements (C.criterion contract)
-    requiredScores = nub [side | requirement <- requirements, N.ScoredPathLogRatioWithin side _ <- [C.relation requirement]]
+    requiredScores = nub [side | requirement <- requirements, N.ScoredPath side _ <- [C.relation requirement]]
     requiredProbes = requiredProbePlans requirements
     scoreProblems =
         duplicates "execution:collection.scores" (scorePaths collection)

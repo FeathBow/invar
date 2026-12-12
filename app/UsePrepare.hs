@@ -151,7 +151,7 @@ uncovered decimal document =
         Just (Array values) -> not (null values)
         _ -> False
     pathsDeclared = anyRelation (Text.isPrefixOf "training-path-")
-    scoredDeclared = anyRelation (`elem` ["reference-path-log-ratio", "candidate-path-log-ratio"])
+    scoredDeclared = anyRelation (\kind -> any (`Text.isPrefixOf` kind) ["reference-path-", "candidate-path-"])
     probedDeclared = anyRelation (== "full-vocabulary-kl")
     anyRelation selected = case at ["decisions", "requirements", "numerical"] of
         Just (Array values) -> any (relationKind selected) values

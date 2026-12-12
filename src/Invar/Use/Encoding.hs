@@ -20,6 +20,7 @@ import Data.Text.Encoding qualified as Text
 import Invar.Artifact qualified as Artifact
 import Invar.Json qualified as Json
 import Invar.Numerical qualified as N
+import Invar.Paths qualified as Paths
 import Invar.Policy qualified as Policy
 import Invar.Spec.Decode qualified as Decode
 import Invar.Spec.Domain qualified as D
@@ -122,8 +123,12 @@ parseRelation = withObject "numerical relation" $ \fields -> do
         "model-substitution" -> exact N.ModelSubstitution fields
         "prefix-log-ratio" -> bounded N.PrefixLogRatioWithin fields
         "path-log-ratio" -> bounded N.PathLogRatioWithin fields
-        "reference-path-log-ratio" -> bounded (N.ScoredPathLogRatioWithin N.Reference) fields
-        "candidate-path-log-ratio" -> bounded (N.ScoredPathLogRatioWithin N.Candidate) fields
+        "reference-path-words" -> exact (N.ScoredPath N.Reference Paths.SameWords) fields
+        "candidate-path-words" -> exact (N.ScoredPath N.Candidate Paths.SameWords) fields
+        "reference-path-token-log-gap" -> bounded (N.ScoredPath N.Reference . Paths.PerTokenLogGapWithin) fields
+        "candidate-path-token-log-gap" -> bounded (N.ScoredPath N.Candidate . Paths.PerTokenLogGapWithin) fields
+        "reference-path-log-ratio" -> bounded (N.ScoredPath N.Reference . Paths.PathLogRatioWithin) fields
+        "candidate-path-log-ratio" -> bounded (N.ScoredPath N.Candidate . Paths.PathLogRatioWithin) fields
         "full-vocabulary-kl" -> do
             Json.fields ["kind", "path", "direction", "budget"] fields
             side <- fields .: "path" >>= named [("reference", N.Reference), ("candidate", N.Candidate)]
@@ -250,7 +255,10 @@ relationValue relation = case relation of
     N.ModelSubstitution -> exact "model-substitution"
     N.PrefixLogRatioWithin bound -> bounded "prefix-log-ratio" bound
     N.PathLogRatioWithin bound -> bounded "path-log-ratio" bound
-    N.ScoredPathLogRatioWithin side bound -> bounded (case side of N.Reference -> "reference-path-log-ratio"; N.Candidate -> "candidate-path-log-ratio") bound
+    N.ScoredPath side compared -> case compared of
+        Paths.SameWords -> exact (scored side "words")
+        Paths.PerTokenLogGapWithin bound -> bounded (scored side "token-log-gap") bound
+        Paths.PathLogRatioWithin bound -> bounded (scored side "log-ratio") bound
     N.FullVocabularyKLWithin side direction bound ->
         object
             [ "kind" .= String "full-vocabulary-kl"
@@ -266,6 +274,8 @@ relationValue relation = case relation of
     bounded kind bound = object ["kind" .= String kind, "budget" .= rational bound]
     sideName N.Reference = String "reference"
     sideName N.Candidate = String "candidate"
+    scored N.Reference statistic = "reference-path-" <> statistic
+    scored N.Candidate statistic = "candidate-path-" <> statistic
 
 standardValue :: C.Standard -> Value
 standardValue C.FiniteDomain = object ["kind" .= String "finite_domain"]

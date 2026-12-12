@@ -72,7 +72,7 @@ premisesFor declared = sort (nub (admission ++ measured ++ generated ++ path ++ 
 
 scoredRelation :: C.NumericalRequirement -> Bool
 scoredRelation requirement = case C.relation requirement of
-    N.ScoredPathLogRatioWithin _ _ -> True
+    N.ScoredPath _ _ -> True
     _ -> False
 
 probedRelation :: C.NumericalRequirement -> Bool
