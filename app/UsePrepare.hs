@@ -212,7 +212,13 @@ readMethod path specified = do
     case Measurement.prepare (specified program) of
         Right method -> pure method
         Left (Measurement.InvalidProgram found) -> refuse format [Problem "artifact-invalid" ("artifact:" ++ path) ("The measurement program does not load: " ++ show found)]
+        Left (Measurement.UnboundSources sources) -> invalid "bindings" ("The program reads sources that no binding supplies: " ++ show (toList sources))
+        Left (Measurement.UnreadBindings sources) -> invalid "bindings" ("Bindings supply sources that the program does not read: " ++ show (toList sources))
+        Left (Measurement.MistypedField source field expected) -> invalid "bindings" ("The program reads " ++ show source ++ " as " ++ show expected ++ ", which " ++ show field ++ " is not")
+        Left (Measurement.UndeclaredOutput found) -> invalid "sink" ("The program does not emit exactly one number to the declared sink and specification; it emits " ++ show found)
         Left found -> refuse format [Problem "invalid-value" "declaration:decisions.scoring" ("The declared method is not valid: " ++ show found)]
+  where
+    invalid field text = refuse format [Problem "invalid-value" ("declaration:decisions.scoring." ++ field) text]
 
 readPolicy :: String -> FilePath -> IO Policy.Description
 readPolicy name path = do
@@ -297,7 +303,7 @@ declaration document =
         L.object scoringPath found `andThen` \fields ->
             L.field "missing-decision" scoringPath fields "method" `andThen` L.text "missing-decision" (L.child scoringPath "method") `andThen` \case
                 "exact-decimal" -> L.only scoringPath ["method"] fields *> unread artifacts *> value (ExactDecimal, "Each response is scored by exact-decimal: loss 0 when its final line states the expected number, 1 otherwise or when truncated.")
-                "none" -> L.only scoringPath ["method"] fields *> unread artifacts *> value (Unmeasured, "No response is measured; the decision covers the numerical requirements only.")
+                "none" -> L.only scoringPath ["method"] fields *> unread artifacts *> value (Unmeasured, "No response is measured; the decision covers the numerical and invariance requirements only.")
                 "declared" ->
                     L.only scoringPath ["method", "sink", "specification", "bindings", "lower", "upper", "orientation", "meaning"] fields
                         *> ( declare

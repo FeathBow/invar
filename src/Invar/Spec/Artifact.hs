@@ -1,10 +1,11 @@
 {-# LANGUAGE Safe #-}
 
-module Invar.Spec.Artifact (Checked, LoadError (..), encode, load, bytes, run) where
+module Invar.Spec.Artifact (Checked, LoadError (..), encode, load, bytes, run, inputs, outputs) where
 
 import Control.DeepSeq (force)
 import Control.Monad (unless)
 import Data.ByteString (ByteString)
+import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set (Set)
 import Data.Set qualified as Set
@@ -16,7 +17,7 @@ import Invar.Spec.Operator qualified as O
 import Invar.Spec.Program
 import Invar.Spec.Syntax qualified as Syntax
 
-data Checked = Checked ByteString (E.World -> Either E.Error [E.Emission])
+data Checked = Checked ByteString (Map Source Type) [(String, String, Type)] (E.World -> Either E.Error [E.Emission])
 
 data LoadError
     = SyntaxError String
@@ -39,7 +40,7 @@ load encoded = do
     finite `seq` checkMeanings meaning
     either (Left . ValidationError) Right (D.checkSchema schema)
     execute <- either (Left . ValidationError) Right (E.prepareCommands meaning program)
-    pure (Checked encoded execute)
+    pure (Checked encoded (sources schema) [(name, role, inputType output) | Emit name role _ <- program, Just output <- [Map.lookup name (sinks schema)]] execute)
 
 checkMeanings :: E.Semantics -> Either LoadError ()
 checkMeanings meaning = do
@@ -53,7 +54,13 @@ checkMeanings meaning = do
         unless (actual == declared) (Left (MeaningMismatch name declared actual))
 
 bytes :: Checked -> ByteString
-bytes (Checked encoded _) = encoded
+bytes (Checked encoded _ _ _) = encoded
 
 run :: Checked -> E.World -> Either E.Error [E.Emission]
-run (Checked _ execute) = execute
+run (Checked _ _ _ execute) = execute
+
+inputs :: Checked -> Map Source Type
+inputs (Checked _ declared _ _) = declared
+
+outputs :: Checked -> [(String, String, Type)]
+outputs (Checked _ _ emitted _) = emitted

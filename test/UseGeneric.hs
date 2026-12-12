@@ -4,6 +4,7 @@ module UseGeneric (useGeneric) where
 
 import Data.Aeson (encode)
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Foldable (for_)
 import Data.List (nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
@@ -28,7 +29,7 @@ useGeneric =
         [ ("an answer-free event uses the same evidence and admission rules", once event)
         , ("numerical-only contracts require no evaluator or invented losses", once numericalOnly)
         , ("method identity and domain units remain part of the contract", once correspondence)
-        , ("measurement outputs cannot escape their declared range or bindings", once invalidMeasurement)
+        , ("a method whose bindings, field types or output disagree with its program is refused when prepared", once invalidMeasurement)
         , ("generic declarations round trip without a workload or standard answer", once encoding)
         ]
   where
@@ -139,10 +140,20 @@ invalidMeasurement = do
     case U.observe supplied {U.measurement = Just missing} of
         Left (U.MeasurementFailed _ _ (M.MissingParameter "missing")) -> success
         other -> annotateShow other >> failure
-    wrongType <- evalEither (M.prepare (M.specification selected) {M.bindings = Map.singleton (P.Semantic "event") (M.ObservedField M.Response)})
-    case U.observe supplied {U.measurement = Just wrongType} of
-        Left (U.MeasurementFailed _ _ (M.EvaluationFailed (M.InvalidInputs _))) -> success
-        other -> annotateShow other >> failure
+    let declared = M.specification selected
+        source = P.Semantic "event"
+    M.prepare declared {M.bindings = Map.singleton source (M.ObservedField M.Response)} === Left (M.MistypedField source M.Response P.BooleanType)
+    M.prepare declared {M.bindings = Map.empty} === Left (M.UnboundSources (Set.singleton source))
+    M.prepare declared {M.bindings = Map.insert (P.Semantic "other") (M.ObservedField M.Seed) (M.bindings declared)} === Left (M.UnreadBindings (Set.singleton (P.Semantic "other")))
+    M.prepare declared {M.sink = "other"} === Left (M.UndeclaredOutput [("event", "truncation-event/v1", P.NumberType)])
+    for_ [minBound .. maxBound] $ \field -> do
+        let declaredSource = P.Semantic "field"
+            output = P.Sink "field/v1" P.NumberType (Set.singleton declaredSource) Set.empty
+            meaning = E.Semantics (P.Schema (Map.singleton declaredSource (M.fieldType field)) Map.empty (Map.singleton "field" output)) Map.empty
+            bytes = A.encode meaning [P.Emit "field" "field/v1" (number 0)]
+        reading <- evalEither (M.prepare (M.MethodSpec bytes (Map.singleton declaredSource (M.ObservedField field)) "field" "field/v1" 0 1 M.IncreasingLoss "Reads one observed field; fixture only"))
+        _ <- evalEither (U.observe supplied {U.measurement = Just reading})
+        success
 
 encoding :: PropertyT IO ()
 encoding = do

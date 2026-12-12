@@ -8,6 +8,7 @@ import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
+import Invar.Cohort qualified as Cohort
 import Invar.Spec.Domain qualified as D
 import Invar.Spec.Value (Value)
 import Invar.Workload qualified as Workload
@@ -25,7 +26,7 @@ domain name parameters document = do
   where
     input (key, task) = D.Input key (Workload.prompt task) (Workload.prompt task) (Workload.tokens task) (Workload.temperature task) (Workload.seed task) (parameters task)
 
-ungraded :: Workload.DocumentOf grade -> Either Error D.Domain
+ungraded :: Workload.DocumentOf Cohort.Ungraded -> Either Error D.Domain
 ungraded = domain "ungraded workload" (const Map.empty)
 
 validate :: (Workload.TaskOf grade -> Map String (Value Natural)) -> [Workload.TaskOf grade] -> Either Error ()

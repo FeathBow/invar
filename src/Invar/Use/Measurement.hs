@@ -6,6 +6,7 @@ module Invar.Use.Measurement (
     Method,
     Measurement,
     Error (..),
+    fieldType,
     prepare,
     specification,
     value,
