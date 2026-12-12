@@ -7,7 +7,7 @@ module Invar.Score (
     Permit,
     Report,
     Error (..),
-    LogRatio (..),
+    Paths.Difference (..),
     prepare,
     targetOf,
     withProbe,
@@ -51,8 +51,8 @@ import Invar.Infer.Trajectory qualified as Trajectory
 import Invar.Infer.Wire qualified as Wire
 import Invar.Json qualified as Json
 import Invar.Load qualified as Load
+import Invar.Paths qualified as Paths
 import Invar.Policy qualified as Policy
-import Invar.Score.Output (LogRatio (..))
 import Invar.Score.Output qualified as Output
 import Invar.Score.Probe qualified as Probe
 import Invar.Score.Program qualified as Program
@@ -181,7 +181,7 @@ observeRecords (Permit call@(Call (Plan source selected inspection probes) bound
                 admitted = Inference.sourceTrajectory source
                 original = S.Source (Trajectory.request admitted) (Trajectory.binding admitted) sourceDescription (Inference.sourceLog source)
                 scored = S.Source (Infer.requested selected) bound description digest
-                measured = S.Fact original scored (Output.probabilityWords body) (Output.logRatio body) (Lazy.toStrict (encode (Output.observation body)))
+                measured = S.Fact original scored (Output.probabilityWords body) (Output.gap body) (Lazy.toStrict (encode (Output.observation body)))
             pure (Report resultCompletion loadedFact body measured consumption)
         Nothing -> Left (Protocol "Score invocation did not complete")
 
@@ -204,8 +204,8 @@ completion (Report value _ _ _ _) = value
 probabilityWords :: Report -> [Word32]
 probabilityWords (Report _ _ body _ _) = Output.probabilityWords body
 
-logRatio :: Report -> LogRatio
-logRatio (Report _ _ body _ _) = Output.logRatio body
+logRatio :: Report -> Paths.Difference
+logRatio (Report _ _ body _ _) = Paths.ratio (Output.gap body)
 
 fullVocabulary :: Report -> Maybe S.Distribution
 fullVocabulary (Report _ _ body _ _) = Output.fullVocabulary body
@@ -226,7 +226,7 @@ describe (Report completed _ body measured consumption) =
         , "log_sha256" .= S.sourceLog (S.target measured)
         , "binding" .= Wire.bindingValue (V.completedBinding completed)
         , "observation" .= Output.observation body
-        , "source_minus_target_log_ratio" .= Output.ratioValue (Output.logRatio body)
+        , "source_minus_target_log_ratio" .= Paths.differenceValue (Paths.ratio (Output.gap body))
         , "strength" .= (case Output.fullVocabulary body of Nothing -> "finite_path_observation"; Just _ -> "finite_full_vocabulary_observation" :: String)
         , "use_admission" .= ("not_evaluated" :: String)
         , "consumption" .= Tokenizer.consumptionValue consumption

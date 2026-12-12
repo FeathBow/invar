@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Invar.Score.Output (Input (..), Body (..), LogRatio (..), observe, ratioValue) where
+module Invar.Score.Output (Input (..), Body (..), observe) where
 
 import Control.Monad (unless, when)
 import Crypto.Hash.SHA256 qualified as SHA256
@@ -10,29 +10,26 @@ import Data.Aeson.Types (Parser, parseEither)
 import Data.ByteString (ByteString)
 import Data.Foldable (traverse_)
 import Data.Map.Strict qualified as Map
-import Data.Ratio (denominator, numerator)
 import Data.Text.Encoding (decodeUtf8)
 import Data.Word (Word32)
-import GHC.Float (castWord32ToFloat)
 import Invar.Artifact qualified as Artifact
-import Invar.Float32 qualified as Float32
 import Invar.Infer qualified as Infer
 import Invar.Infer.Observation qualified as Inference
 import Invar.Infer.Result qualified as Result
 import Invar.Infer.Trajectory qualified as Trajectory
 import Invar.Json qualified as Json
+import Invar.Paths qualified as Paths
 import Invar.Policy qualified as Policy
 import Invar.Score.Execution qualified as Execution
 import Invar.Score.Probe qualified as Probe
 import Invar.Score.Resources qualified as Resources
-import Invar.Spec.Score (LogRatio (..))
 import Invar.Spec.Score qualified as S
 import Invar.Tokenizer qualified as Tokenizer
 import Numeric.Natural (Natural)
 
 data Input = Input {source :: Inference.Source, target :: Infer.Request, inspection :: ByteString, materialization :: Policy.Description, coordinates :: Tokenizer.Coordinates, probeSteps :: [Natural], measurements :: [Object]}
 
-data Body = Body {probabilityWords :: [Word32], logRatio :: LogRatio, fullVocabulary :: Maybe S.Distribution, measurement :: Maybe Object, observation :: Value}
+data Body = Body {probabilityWords :: [Word32], gap :: Paths.Gap, fullVocabulary :: Maybe S.Distribution, measurement :: Maybe Object, observation :: Value}
     deriving (Eq, Show)
 
 observe :: Input -> Value -> Either String Body
@@ -61,10 +58,7 @@ parse inputs value fields = do
     fields .: "implementation" >>= withObject "score implementation" implementation
     encoded <- fields .: "log_probability_bits"
     unless (length encoded == length response) (fail "Scored probabilities do not cover the complete prescribed response")
-    values <- traverse probability encoded
-    let ratio = case sequence values of
-            Nothing -> PositiveInfinity
-            Just finite -> Finite (sum (zipWith (\p q -> toRational p - q) (Result.behavior original) finite))
+    compared <- either (fail . ("Expected nonpositive FP32 log probabilities or negative-infinite zero support: " ++) . show) pure (Paths.compareWords (Result.behaviorBits original) encoded)
     (vectors, measured) <-
         if full
             then do
@@ -74,7 +68,7 @@ parse inputs value fields = do
                 distribution <- fields .: "full_vocabulary" >>= Probe.observe relation (Tokenizer.output (coordinates inputs)) (probeSteps inputs, zip response encoded)
                 pure (Just distribution, Just measured)
             else pure (Nothing, Nothing)
-    pure (Body encoded ratio vectors measured value)
+    pure (Body encoded compared vectors measured value)
 
 equals :: (Eq a, FromJSON a) => Object -> Key -> a -> Parser ()
 equals fields key expected = do
@@ -98,13 +92,3 @@ implementation fields = do
     when (Map.null (sources :: Map.Map String Value) || any null (Map.keys sources)) (fail "Missing implementation source identities")
     traverse_ Json.identity sources
     when (Map.null (packages :: Map.Map String String) || any null (Map.keys packages) || any null (Map.elems packages)) (fail "Missing implementation package versions")
-
-probability :: Word32 -> Parser (Maybe Rational)
-probability 0xff800000 = pure Nothing
-probability encoded = do
-    unless (Float32.logProbability encoded) (fail "Expected a nonpositive FP32 log probability or negative-infinite zero support")
-    pure (Just (toRational (castWord32ToFloat encoded)))
-
-ratioValue :: LogRatio -> Value
-ratioValue (Finite value) = object ["kind" .= ("finite" :: String), "numerator" .= numerator value, "denominator" .= denominator value]
-ratioValue PositiveInfinity = object ["kind" .= ("positive_infinity" :: String)]

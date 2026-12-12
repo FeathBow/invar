@@ -2,12 +2,15 @@
 
 module UsePrepare (usePrepare) where
 
+import Control.Monad (forM_)
+import Data.Aeson (Value (..), object, (.=))
 import Data.ByteString.Char8 qualified as Bytes
 import Data.Either (isLeft)
 import Data.List (nub, sort)
 import Data.Ratio ((%))
 import Hedgehog
 import Invar.Numerical qualified as N
+import Invar.Paths qualified as P
 import Invar.Use qualified as U
 import Invar.Use.Prepare qualified as Prepare
 import UseAdmission (contractFor)
@@ -23,6 +26,7 @@ usePrepare =
         , ("units follow the domain's aggregation, not the input count", once counted)
         , ("a training path relation declares path premises", once pathPremises)
         , ("scored and probed relations declare their own premises", once scorePremises)
+        , ("declared relations are classified only when they decode", once declaredRelations)
         ]
   where
     once = withTests 1 . property
@@ -76,7 +80,23 @@ scorePremises :: PropertyT IO ()
 scorePremises = do
     supplied <- F.fixture F.trials
     base <- contractFor supplied
-    let scored = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPathLogRatioWithin N.Candidate (1 % 2)) [] "Score only"]}}
+    let scored relation = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPath N.Candidate relation) [] "Score only"]}}
         probed = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.FullVocabularyKLWithin N.Candidate N.ReferenceToCandidate (1 % 2)) [0, 1] "Probe only"]}}
-    assert (all (`elem` Prepare.expectedPremises scored) [U.ScoreAuthenticity, U.ScoredBehavior, U.OwnCacheScoring, U.ScoringCorrespondence])
+    forM_ [P.SameWords, P.PerTokenLogGapWithin (1 % 2), P.PathLogRatioWithin (1 % 2)] $ \relation ->
+        assert (all (`elem` Prepare.expectedPremises (scored relation)) [U.ScoreAuthenticity, U.ScoredBehavior, U.OwnCacheScoring, U.ScoringCorrespondence])
     assert (all (`elem` Prepare.expectedPremises probed) [U.ProbeAuthenticity, U.FullVocabularyBehavior, U.OwnCacheProbing, U.ProbingCorrespondence, U.VocabularyCorrespondence])
+
+declaredRelations :: PropertyT IO ()
+declaredRelations = do
+    let relation kind fields = object (("kind" .= String kind) : fields)
+        budget = ["budget" .= object ["numerator" .= (1 :: Int), "denominator" .= (2 :: Int)]]
+        learner = ["learner" .= String "candidate"]
+        classes value = (\decoded -> (Prepare.trainingRelation decoded, Prepare.scoredRelation decoded, Prepare.probedRelation decoded)) <$> U.decodeRelation value
+    forM_ ["reference", "candidate"] $ \side -> do
+        classes (relation (side <> "-path-words") []) === Just (False, True, False)
+        classes (relation (side <> "-path-token-log-gap") budget) === Just (False, True, False)
+        classes (relation (side <> "-path-log-ratio") budget) === Just (False, True, False)
+    classes (relation "training-path-token-log-gap" (learner ++ budget)) === Just (True, False, False)
+    classes (relation "full-vocabulary-kl" (["path" .= String "reference", "direction" .= String "reference-candidate"] ++ budget)) === Just (False, False, True)
+    forM_ [relation "reference-path-typo" budget, relation "training-path-typo" (learner ++ budget), relation "full-vocabulary" budget] $ \value ->
+        classes value === Nothing

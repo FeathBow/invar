@@ -86,7 +86,7 @@ data Relation
     | SameTermination
     | PrefixLogRatioWithin Rational
     | PathLogRatioWithin Rational
-    | ScoredPathLogRatioWithin Side Rational
+    | ScoredPath Side Paths.Relation
     | FullVocabularyKLWithin Side Direction Rational
     | SamePathWords Side
     | PerTokenLogGapWithin Side Rational
@@ -133,10 +133,10 @@ judgeRelation relation observed = case relation of
     SameTokens -> decide (tokensEqual measured)
     SameBehaviorBits -> decide (behaviorBitsEqual measured)
     SameTermination -> decide (sameTermination measured)
-    PrefixLogRatioWithin budget -> budgeted budget (bounded budget (Score.Finite (prefixLogRatio measured)))
+    PrefixLogRatioWithin budget -> budgeted budget (bounded budget (prefixLogRatio measured))
     PathLogRatioWithin budget -> budgeted budget (commonPath budget measured)
-    ScoredPathLogRatioWithin side budget ->
-        budgeted budget (maybe (Insufficient (MissingScoredPath side)) (bounded budget . Score.logRatio) (lookup side (scores observed)))
+    ScoredPath side compared ->
+        maybe id budgeted (Paths.budget compared) (maybe (Insufficient (MissingScoredPath side)) (decide . Paths.holds compared . Score.gap) (lookup side (scores observed)))
     FullVocabularyKLWithin side direction budget -> budgeted budget (distributionBound (side, direction) budget observed)
     SamePathWords _ -> Insufficient MissingPathObservations
     PerTokenLogGapWithin _ _ -> Insufficient MissingPathObservations
@@ -150,7 +150,7 @@ sameTermination measured = referenceLength measured == candidateLength measured 
 
 commonPath :: Rational -> Path -> Judgement
 commonPath budget measured
-    | tokensEqual measured && sameTermination measured = bounded budget (Score.Finite (prefixLogRatio measured))
+    | tokensEqual measured && sameTermination measured = bounded budget (prefixLogRatio measured)
     | otherwise = Insufficient MissingCrossScoring
 
 budgeted :: Rational -> Judgement -> Judgement
@@ -158,9 +158,8 @@ budgeted budget result
     | budget < 0 = Insufficient (InvalidBudget budget)
     | otherwise = result
 
-bounded :: Rational -> Score.LogRatio -> Judgement
-bounded budget (Score.Finite value) = decide (abs value <= budget)
-bounded _ Score.PositiveInfinity = Violated
+bounded :: Rational -> Rational -> Judgement
+bounded budget value = decide (abs value <= budget)
 
 decide :: Bool -> Judgement
 decide True = Satisfied
