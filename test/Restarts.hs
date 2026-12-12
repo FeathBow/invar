@@ -181,14 +181,14 @@ stale = do
 
 windows :: PropertyT IO ()
 windows = do
-    fixture <- prepared 0 ([0], [6, 12]) ([5], [11, 17])
+    fixture <- prepared 0 ([0], [6, 7, 12]) ([5, 6], [11 .. 20])
     (_, retried) <- resumedTwice fixture
     checked <- inspected fixture retried >>= evalEither
     let history = History.describe checked
         attempt = withObject "attempt" $ \fields -> (,,,) <$> fields .: "update" <*> fields .: "attempt" <*> fields .: "consumed" <*> fields .: "outcome"
     recorded <- evalEither (parseEither (withObject "history" (\fields -> fields .: "attempts" >>= traverse attempt)) history)
     [(update, tried, outcome) | (update, tried, _ :: [Value], outcome :: Value) <- recorded] === [(0 :: Natural, 0 :: Natural, committed 1), (1, 1, concluded), (1, 2, committed 2)]
-    [traverse callOf consumed | (_, _, consumed, _) <- recorded] === [Right [0 .. 4], Right [6 .. 10], Right [12 .. 16]]
+    [traverse callOf consumed | (_, _, consumed, _) <- recorded] === [Right [0 .. 4], Right [6 .. 10], Right [6 .. 10]]
     parseEither (withObject "history" (.: "restarts")) (History.recorded checked) === Right (2 :: Natural)
   where
     committed version = object ["committed" .= (version :: Natural)]
@@ -197,7 +197,7 @@ windows = do
 
 mutated :: PropertyT IO ()
 mutated = do
-    fixture <- prepared 0 ([0], [6, 12]) ([5], [11, 17])
+    fixture <- prepared 0 ([0], [6, 7, 12]) ([5, 6], [11 .. 20])
     (output, retried) <- resumedTwice fixture
     _ <- inspected fixture output >>= evalEither
     _ <- inspected fixture retried >>= evalEither

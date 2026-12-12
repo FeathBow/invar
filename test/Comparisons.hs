@@ -53,7 +53,7 @@ retried = do
     again <- Recoveries.retriedRun fixture
     scheduleOf (History.generations again) === scheduleOf (History.generations finished)
     History.identities again /== History.identities finished
-    map (parseEither executed . History.recorded) [finished, again] === [Right (2, 1, 0), Right (4, 2, 1)]
+    map (parseEither executed . History.recorded) [finished, again] === [Right (2, 1, 0), Right (3, 2, 1)]
   where
     executed :: Value -> Parser (Int, Int, Int)
     executed = withObject "recorded execution" $ \fields -> (,,) <$> fields .: "processes" <*> (length <$> (fields .: "attempts" :: Parser [Value])) <*> fields .: "restarts"

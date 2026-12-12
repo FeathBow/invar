@@ -1,14 +1,15 @@
 {-# LANGUAGE RoleAnnotations #-}
 {-# LANGUAGE TypeFamilies #-}
 
-module Invar.Rollout (Driver, Mode (..), OptionsOf (..), Options, Observer (..), BatchOf, Batch, SampleOf, Sample, Error (..), withDriver, withConfiguredDriver, withRecordedDriver, run, runObserved, silent, samples, delivered, name, group, trajectory, reward, scored) where
+module Invar.Rollout (Driver, Mode (..), OptionsOf (..), Options, Observer (..), BatchOf, Batch, SampleOf, Sample, Error (..), withDriver, withConfiguredDriver, withRecordedDriver, run, runObserved, runSelected, finish, silent, samples, delivered, name, group, trajectory, reward, scored) where
 
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
 import Control.Exception (SomeException, finally, mask, onException, throwIO, try, uninterruptibleMask_)
 import Data.Bifunctor (first)
 import Data.IORef (modifyIORef', newIORef, readIORef)
-import Data.List (sortOn)
+import Data.List (sort, sortOn)
+import Data.Map.Strict qualified as Map
 import Invar.Cohort qualified as C
 import Invar.Infer.Batch qualified as Batch
 import Invar.Infer.Invocation qualified as I
@@ -75,6 +76,40 @@ runObserved :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade ->
 runObserved driver observer options = case C.withCohort (definition options) (collect driver observer options) of
     Left problem -> pure (Left (Declaration problem))
     Right action -> action
+
+runSelected :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> [Natural] -> [(Natural, Trajectory)] -> IO (Either Error (BatchOf scope grade))
+runSelected driver@(Driver lock _ _ _) observer options missing kept = case C.withCohort
+    (definition options)
+    ( \cohort -> do
+        let members = C.members cohort
+            count = fromIntegral (length members)
+            indices = sort (missing ++ map fst kept)
+        if indices /= [0 .. count - 1]
+            then pure (Left (Admission C.IncompleteCohort))
+            else case traverse (memberAt members count) missing of
+                Left problem -> pure (Left problem)
+                Right selected -> withMVar lock $ \() -> do
+                    base <- reserve driver count
+                    completed <- execute driver observer options (base, selected)
+                    pure $ do
+                        done <- completed
+                        let observed = Map.fromList [(index, (observation, executed)) | (index, observation, executed) <- done]
+                        recorded <- traverse (recordedAt members kept observed) [0 .. count - 1]
+                        finish (definition options) cohort recorded
+    ) of
+    Left problem -> pure (Left (Declaration problem))
+    Right action -> action
+  where
+    memberAt members count index
+        | index < count = Right (index, members !! fromIntegral index)
+        | otherwise = Left (Dispatch "A selected request names no task")
+    recordedAt members retained observed index = case Map.lookup index observed of
+        Just (observation, executed) -> pure (index, observation, executed)
+        Nothing -> case lookup index retained of
+            Just executed -> do
+                observation <- first Admission (C.record (members !! fromIntegral index) executed)
+                pure (index, observation, executed)
+            Nothing -> Left (Admission C.IncompleteCohort)
 
 collect :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> C.CohortOf cohort grade -> IO (Either Error (BatchOf scope grade))
 collect driver@(Driver lock _ _ _) observer options cohort = case planning of
