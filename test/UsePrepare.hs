@@ -3,6 +3,7 @@
 module UsePrepare (usePrepare) where
 
 import Control.Monad (forM_)
+import Data.Aeson (Value (..), object, (.=))
 import Data.ByteString.Char8 qualified as Bytes
 import Data.Either (isLeft)
 import Data.List (nub, sort)
@@ -25,6 +26,7 @@ usePrepare =
         , ("units follow the domain's aggregation, not the input count", once counted)
         , ("a training path relation declares path premises", once pathPremises)
         , ("scored and probed relations declare their own premises", once scorePremises)
+        , ("declared relations are classified only when they decode", once declaredRelations)
         ]
   where
     once = withTests 1 . property
@@ -83,3 +85,18 @@ scorePremises = do
     forM_ [P.SameWords, P.PerTokenLogGapWithin (1 % 2), P.PathLogRatioWithin (1 % 2)] $ \relation ->
         assert (all (`elem` Prepare.expectedPremises (scored relation)) [U.ScoreAuthenticity, U.ScoredBehavior, U.OwnCacheScoring, U.ScoringCorrespondence])
     assert (all (`elem` Prepare.expectedPremises probed) [U.ProbeAuthenticity, U.FullVocabularyBehavior, U.OwnCacheProbing, U.ProbingCorrespondence, U.VocabularyCorrespondence])
+
+declaredRelations :: PropertyT IO ()
+declaredRelations = do
+    let relation kind fields = object (("kind" .= String kind) : fields)
+        budget = ["budget" .= object ["numerator" .= (1 :: Int), "denominator" .= (2 :: Int)]]
+        learner = ["learner" .= String "candidate"]
+        classes value = (\decoded -> (Prepare.trainingRelation decoded, Prepare.scoredRelation decoded, Prepare.probedRelation decoded)) <$> U.decodeRelation value
+    forM_ ["reference", "candidate"] $ \side -> do
+        classes (relation (side <> "-path-words") []) === Just (False, True, False)
+        classes (relation (side <> "-path-token-log-gap") budget) === Just (False, True, False)
+        classes (relation (side <> "-path-log-ratio") budget) === Just (False, True, False)
+    classes (relation "training-path-token-log-gap" (learner ++ budget)) === Just (True, False, False)
+    classes (relation "full-vocabulary-kl" (["path" .= String "reference", "direction" .= String "reference-candidate"] ++ budget)) === Just (False, False, True)
+    forM_ [relation "reference-path-typo" budget, relation "training-path-typo" (learner ++ budget), relation "full-vocabulary" budget] $ \value ->
+        classes value === Nothing

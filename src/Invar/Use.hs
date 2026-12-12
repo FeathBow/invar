@@ -52,6 +52,7 @@ module Invar.Use (
     describeFinding,
     describeDecision,
     decodeContract,
+    decodeRelation,
     describeContract,
     describeConfidence,
     bounds,
@@ -78,7 +79,7 @@ import Invar.Spec.Use qualified as U
 import Invar.Use.Admission (Admission, AdmissionProblem (..), Decision (..), ReliedOn (..), admissionContract, admissionScope, admit, conditions, evidence, validate)
 import Invar.Use.Contract (Budget (..), Criterion (..), InvarianceRequirement (..), LossRequirement (..), NumericalRequirement (..), Population (..), Premise (..), Reliance (..), Standard (..), Transfer (..), UseContract (..))
 import Invar.Use.Contract qualified as Contract
-import Invar.Use.Encoding (decodeContract, describeContract)
+import Invar.Use.Encoding (decodeContract, decodeRelation, describeContract)
 import Invar.Use.Encoding qualified as Encoding
 import Invar.Use.Finding (Finding (..), PolicyDifference (..), establish, finding, lossClaims, pathPolicyDifferences)
 import Invar.Use.Observation (BoundRun (..), Case (..), ObservationError (..), observe)

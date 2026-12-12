@@ -150,18 +150,12 @@ uncovered decimal document =
     nonempty name = case at ["decisions", "requirements", name] of
         Just (Array values) -> not (null values)
         _ -> False
-    pathsDeclared = anyRelation (Text.isPrefixOf "training-path-")
-    scoredDeclared = anyRelation (\kind -> any (`Text.isPrefixOf` kind) ["reference-path-", "candidate-path-"])
-    probedDeclared = anyRelation (== "full-vocabulary-kl")
-    anyRelation selected = case at ["decisions", "requirements", "numerical"] of
-        Just (Array values) -> any (relationKind selected) values
-        _ -> False
-    relationKind selected (Object fields) = case Fields.lookup "relation" fields of
-        Just (Object relation) -> case Fields.lookup "kind" relation of
-            Just (String kind) -> selected kind
-            _ -> False
-        _ -> False
-    relationKind _ _ = False
+    pathsDeclared = any Prepare.trainingRelation relations
+    scoredDeclared = any Prepare.scoredRelation relations
+    probedDeclared = any Prepare.probedRelation relations
+    relations = case at ["decisions", "requirements", "numerical"] of
+        Just (Array values) -> [relation | Object fields <- toList values, Just encoded <- [Fields.lookup "relation" fields], Just relation <- [U.decodeRelation encoded]]
+        _ -> []
     declared = case at ["decisions", "reliance"] of
         Just (Array entries) -> [Text.unpack premise | Object entry <- toList entries, Just (String premise) <- [Fields.lookup "premise" entry]]
         _ -> []

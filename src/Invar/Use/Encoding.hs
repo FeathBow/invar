@@ -1,11 +1,11 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Invar.Use.Encoding (decodeContract, describeContract, criterionValue, standardValue, domainValue, methodValue) where
+module Invar.Use.Encoding (decodeContract, decodeRelation, describeContract, criterionValue, standardValue, domainValue, methodValue) where
 
 import Control.Monad (unless, (>=>))
 import Data.Aeson (Value (..), encode, object, parseJSON, withObject, (.:), (.=))
 import Data.Aeson.KeyMap qualified as Fields
-import Data.Aeson.Types (Parser, parseEither)
+import Data.Aeson.Types (Parser, parseEither, parseMaybe)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as Bytes
 import Data.ByteString.Char8 qualified as ASCII
@@ -112,6 +112,9 @@ parseNumerical :: Value -> Parser C.NumericalRequirement
 parseNumerical = withObject "numerical requirement" $ \fields -> do
     Json.fields ["relation", "probe_steps", "rationale"] fields
     C.NumericalRequirement <$> (fields .: "relation" >>= parseRelation) <*> fields .: "probe_steps" <*> fields .: "rationale"
+
+decodeRelation :: Value -> Maybe N.Relation
+decodeRelation = parseMaybe parseRelation
 
 parseRelation :: Value -> Parser N.Relation
 parseRelation = withObject "numerical relation" $ \fields -> do

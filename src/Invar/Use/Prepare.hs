@@ -1,7 +1,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE Safe #-}
 
-module Invar.Use.Prepare (UnitReport (..), Sampling (..), Shape (..), shape, expectedPremises, premisesFor, units, basisBytes) where
+module Invar.Use.Prepare (UnitReport (..), Sampling (..), Shape (..), shape, trainingRelation, scoredRelation, probedRelation, expectedPremises, premisesFor, units, basisBytes) where
 
 import Data.ByteString (ByteString)
 import Data.Char (ord)
@@ -33,11 +33,12 @@ shape contract =
         (kind . C.standard <$> C.lossRequirement criterion)
         (not (null (C.numericalRequirements criterion)))
         (not (null (C.invarianceRequirements criterion)))
-        (any (isJust . N.pathSide . C.relation) (C.numericalRequirements criterion))
-        (any scoredRelation (C.numericalRequirements criterion))
-        (any probedRelation (C.numericalRequirements criterion))
+        (any trainingRelation relations)
+        (any scoredRelation relations)
+        (any probedRelation relations)
   where
     criterion = C.criterion contract
+    relations = map C.relation (C.numericalRequirements criterion)
     kind C.FiniteDomain = Finite
     kind (C.HoeffdingPopulation _) = Hoeffding
     kind (C.EmpiricalBernsteinPopulation _) = Bernstein
@@ -70,15 +71,16 @@ premisesFor declared = sort (nub (admission ++ measured ++ generated ++ path ++ 
     parameter (Measurement.Parameter _) = True
     parameter _ = False
 
-scoredRelation :: C.NumericalRequirement -> Bool
-scoredRelation requirement = case C.relation requirement of
-    N.ScoredPath _ _ -> True
-    _ -> False
+trainingRelation :: N.Relation -> Bool
+trainingRelation = isJust . N.pathSide
 
-probedRelation :: C.NumericalRequirement -> Bool
-probedRelation requirement = case C.relation requirement of
-    N.FullVocabularyKLWithin {} -> True
-    _ -> False
+scoredRelation :: N.Relation -> Bool
+scoredRelation (N.ScoredPath _ _) = True
+scoredRelation _ = False
+
+probedRelation :: N.Relation -> Bool
+probedRelation N.FullVocabularyKLWithin {} = True
+probedRelation _ = False
 
 units :: C.UseContract -> UnitReport
 units contract = UnitReport (count inputs) (count grouped) (Map.toList sizes) executions
