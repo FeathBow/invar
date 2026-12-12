@@ -125,3 +125,32 @@ jq .decision.status decision.json
 The observation also shows how the two numerics differ, as diagnostics that do not enter the decision. The stock and row independent profiles produced the same tokens for seven of the eight inputs, and identical probability bits for none. The largest log ratio over a shared prefix was 0.25.
 
 Running `invar use admit` again on the same directory prints the same bytes.
+
+## Measurements without standard answers
+
+The declaration's `scoring.method` is `exact-decimal`, `declared` or `none`. Only `exact-decimal` reads answers. With the other two, the workload's tasks carry no `group` or `answer`, and the domain's inputs have no parameters.
+
+With `declared`, the owner supplies the measurement as a checked program, named by `artifacts.measurement`, and declares its output, the observed fields its sources read, its range, which direction is worse, and what it means. A truncation event over open prompts reads:
+
+```json
+"scoring": {"method": "declared", "sink": "truncation", "specification": "truncation/v1",
+            "bindings": [{"kind": "semantic", "source": "truncated", "field": "Truncated"}],
+            "lower": "0", "upper": "1", "orientation": "increasing_loss",
+            "meaning": "1 when the response reached its token limit without an end-of-sequence token, 0 otherwise"}
+```
+
+```text
+(program 1 (sources ((semantic "truncated") bool)) (signatures) (meanings)
+ (sinks ("truncation" ("truncation/v1" number (allowed (semantic "truncated")) (recorded))))
+ (commands (emit "truncation" "truncation/v1" (if (input (semantic "truncated")) (literal number (number 1 1)) (literal number (number 0 1))))))
+```
+
+Bindings name observed fields only, each read as one program type: `Truncated` as `bool`; `Response`, `Tokens` and `Prompt` as `(sequence token)`; `BehaviorWords` as `(sequence bits)`; `PromptLength` and `Horizon` as `token`; `Seed` as `number`. Prepare refuses a declaration whose bindings do not cover exactly the program's sources, bind a field to a source of another type, or name an output that the program does not emit once as a number. The contract carries the program, and admission measures the retained responses with it. Such a method raises the measurement meaning premise, the measurement input premise when it reads a field, and no parameter premise. The quality budgets and standard are declared as for exact-decimal.
+
+With `none`, nothing is measured, the declaration has no `quality`, and the contract needs at least one numerical requirement. Its decision covers the numerical and invariance requirements only, and raises no measurement premise.
+
+Each of these conclusions is narrower than it may sound:
+
+- The truncation loss is the share of responses that reached the declared token limit without an end-of-sequence token, at the declared temperature and seeds. On MLX a response whose last token at the limit is the end-of-sequence token is not truncated.
+- A full-vocabulary KL requirement bounds the difference between the two distributions on the declared path, in the declared direction, at the declared probe steps, and nowhere else.
+- An admission holds for the declared use and inputs. It does not show that open responses are correct or good.

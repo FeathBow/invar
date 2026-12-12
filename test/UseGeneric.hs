@@ -4,6 +4,8 @@ module UseGeneric (useGeneric) where
 
 import Data.Aeson (encode)
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Foldable (for_)
+import Data.List (nub, sort)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map.Strict qualified as Map
 import Data.Set qualified as Set
@@ -16,6 +18,7 @@ import Invar.Spec.Program qualified as P
 import Invar.Spec.Value (Scalar (..), Value (..))
 import Invar.Use qualified as U
 import Invar.Use.Measurement qualified as M
+import Invar.Use.Prepare qualified as Prepare
 import UseAdmission (contractFor)
 import UseFixture qualified as F
 
@@ -26,7 +29,7 @@ useGeneric =
         [ ("an answer-free event uses the same evidence and admission rules", once event)
         , ("numerical-only contracts require no evaluator or invented losses", once numericalOnly)
         , ("method identity and domain units remain part of the contract", once correspondence)
-        , ("measurement outputs cannot escape their declared range or bindings", once invalidMeasurement)
+        , ("a method whose bindings, field types or output disagree with its program is refused when prepared", once invalidMeasurement)
         , ("generic declarations round trip without a workload or standard answer", once encoding)
         ]
   where
@@ -79,7 +82,11 @@ event = do
         U.Admitted admitted -> do
             assert (any ((== U.MeasurementMeaning) . U.premise . U.supporting) (U.conditions admitted))
             assert (all ((/= U.ParameterMeaning) . U.premise . U.supporting) (U.conditions admitted))
+            premises admitted === Prepare.expectedPremises base {U.criterion = permissive}
         other -> annotateShow other >> failure
+
+premises :: U.Admission -> [U.Premise]
+premises = sort . nub . map (U.premise . U.supporting) . U.conditions
 
 numericalOnly :: PropertyT IO ()
 numericalOnly = do
@@ -94,6 +101,7 @@ numericalOnly = do
         U.Admitted admitted -> do
             assert (all ((/= U.MeasurementMeaning) . U.premise . U.supporting) (U.conditions admitted))
             U.declaredMeasurement (U.admissionContract admitted) === Nothing
+            premises admitted === Prepare.expectedPremises chosen
         other -> annotateShow other >> failure
     case decision base {U.criterion = U.Criterion [] Nothing []} observed of
         U.Undetermined problems -> assert (U.InvalidContract "empty use requirements" `elem` problems)
@@ -132,10 +140,20 @@ invalidMeasurement = do
     case U.observe supplied {U.measurement = Just missing} of
         Left (U.MeasurementFailed _ _ (M.MissingParameter "missing")) -> success
         other -> annotateShow other >> failure
-    wrongType <- evalEither (M.prepare (M.specification selected) {M.bindings = Map.singleton (P.Semantic "event") (M.ObservedField M.Response)})
-    case U.observe supplied {U.measurement = Just wrongType} of
-        Left (U.MeasurementFailed _ _ (M.EvaluationFailed (M.InvalidInputs _))) -> success
-        other -> annotateShow other >> failure
+    let declared = M.specification selected
+        source = P.Semantic "event"
+    M.prepare declared {M.bindings = Map.singleton source (M.ObservedField M.Response)} === Left (M.MistypedField source M.Response P.BooleanType)
+    M.prepare declared {M.bindings = Map.empty} === Left (M.UnboundSources (Set.singleton source))
+    M.prepare declared {M.bindings = Map.insert (P.Semantic "other") (M.ObservedField M.Seed) (M.bindings declared)} === Left (M.UnreadBindings (Set.singleton (P.Semantic "other")))
+    M.prepare declared {M.sink = "other"} === Left (M.UndeclaredOutput [("event", "truncation-event/v1", P.NumberType)])
+    for_ [minBound .. maxBound] $ \field -> do
+        let declaredSource = P.Semantic "field"
+            output = P.Sink "field/v1" P.NumberType (Set.singleton declaredSource) Set.empty
+            meaning = E.Semantics (P.Schema (Map.singleton declaredSource (M.fieldType field)) Map.empty (Map.singleton "field" output)) Map.empty
+            bytes = A.encode meaning [P.Emit "field" "field/v1" (number 0)]
+        reading <- evalEither (M.prepare (M.MethodSpec bytes (Map.singleton declaredSource (M.ObservedField field)) "field" "field/v1" 0 1 M.IncreasingLoss "Reads one observed field; fixture only"))
+        _ <- evalEither (U.observe supplied {U.measurement = Just reading})
+        success
 
 encoding :: PropertyT IO ()
 encoding = do

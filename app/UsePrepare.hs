@@ -14,15 +14,19 @@ import Data.ByteString qualified as Bytes
 import Data.ByteString.Lazy qualified as Lazy
 import Data.Char (toLower)
 import Data.Foldable (toList)
-import Data.List (isSuffixOf)
+import Data.List (intercalate, isSuffixOf, nub)
+import Data.Map.Strict qualified as Map
 import Data.Ratio (denominator, numerator)
 import Data.Text qualified as Text
 import Envelope (Problem (..), command, refuse, succeed)
 import Envelope qualified
 import Invar.Artifact qualified as Artifact
+import Invar.Cohort qualified as Cohort
 import Invar.Policy qualified as Policy
+import Invar.Spec.Program qualified as Program
 import Invar.Use qualified as U
 import Invar.Use.Decimal qualified as Decimal
+import Invar.Use.Inputs qualified as Inputs
 import Invar.Use.Measurement qualified as Measurement
 import Invar.Use.Prepare qualified as Prepare
 import Invar.Workload qualified as Workload
@@ -39,8 +43,11 @@ format = "invar-use-prepared-v1"
 
 data Reliance = Reliance {premise :: String, authority :: String, basis :: [FilePath]}
 
+data Scoring = ExactDecimal | Declared FilePath (Bytes.ByteString -> Measurement.MethodSpec) | Unmeasured
+
 data Declaration = Declaration
-    { workload :: FilePath
+    { scoring :: Scoring
+    , workload :: FilePath
     , referencePolicy :: FilePath
     , candidatePolicy :: FilePath
     , learnerPolicy :: Maybe FilePath
@@ -64,16 +71,19 @@ prepare supplied = do
     Envelope.output format "a contract" output
     (declarationValue, declarationBytes) <- readDeclared format "declaration" declarationPath
     (executionValue, executionBytes) <- readDeclared format "execution" executionPath
-    method <- either (\found -> refuse format [Problem "internal-error" "artifact:measurement" (show found)]) pure Decimal.method
-    (declared, plan) <- either (\found -> refuse format (found ++ uncovered method declarationValue)) pure (Check.run ((,) <$> declaration declarationValue <*> Execution.decode executionValue))
+    decimal <- either (\found -> refuse format [Problem "internal-error" "artifact:measurement" (show found)]) pure Decimal.method
+    (declared, plan) <- either (\found -> refuse format (found ++ uncovered decimal declarationValue)) pure (Check.run ((,) <$> declaration declarationValue <*> Execution.decode executionValue))
     let base = takeDirectory declarationPath
-    domain <- readWorkload (base </> workload declared)
+    (method, domain) <- case scoring declared of
+        ExactDecimal -> (,) (Just decimal) <$> readWorkload True (base </> workload declared)
+        Declared path specified -> (,) . Just <$> readMethod (base </> path) specified <*> readWorkload False (base </> workload declared)
+        Unmeasured -> (,) Nothing <$> readWorkload False (base </> workload declared)
     reference <- readPolicy "reference_policy" (base </> referencePolicy declared)
     candidate <- readPolicy "candidate_policy" (base </> candidatePolicy declared)
     learner <- traverse (readPolicy "learner_policy" . (base </>)) (learnerPolicy declared)
     reliedOn <- traverse (digestBasis base) (zip [0 ..] (reliance declared))
     let (freeze, isolation, selection) = protocols declared
-        skeleton = U.UseContract (purpose declared) domain (Just method) reference candidate learner (fromInteger (context declared)) (U.Criterion [] Nothing []) freeze isolation selection [] []
+        skeleton = U.UseContract (purpose declared) domain method reference candidate learner (fromInteger (context declared)) (U.Criterion [] Nothing []) freeze isolation selection [] []
         document = case U.describeContract skeleton of
             Object encoded -> Object (Fields.insert "criterion" (criterion declared) (Fields.insert "reliance" (toJSONList reliedOn) encoded))
             other -> other
@@ -118,13 +128,17 @@ prepare supplied = do
     toJSON' = Array . foldr (\entry rest -> pure entry <> rest) mempty
 
 uncovered :: Measurement.Method -> Value -> [Problem]
-uncovered method document =
+uncovered decimal document =
     [ Problem "missing-reliance" "declaration:decisions.reliance" ("No reliance is declared for " ++ show kind ++ ", which this contract and execution plan raise")
-    | kind <- Prepare.premisesFor (Prepare.Shape (method <$ quality) (quality >>= standard) (nonempty "numerical") (nonempty "invariance") pathsDeclared scoredDeclared probedDeclared)
+    | kind <- Prepare.premisesFor (Prepare.Shape (measured <* quality) (quality >>= standard) (nonempty "numerical") (nonempty "invariance") pathsDeclared scoredDeclared probedDeclared)
     , show kind `notElem` declared
     ]
   where
     at = foldl (\found name -> found >>= \case Object fields -> Fields.lookup (Key.fromString name) fields; _ -> Nothing) (Just document)
+    measured = case at ["decisions", "scoring", "method"] of
+        Just (String "exact-decimal") -> Just (Map.elems (Measurement.bindings (Measurement.specification decimal)))
+        Just (String "declared") -> Just (maybe [] (either (const []) (map snd) . Check.run . bindings (L.root "declaration")) (at ["decisions", "scoring", "bindings"]))
+        _ -> Nothing
     quality = case at ["decisions", "quality"] of Just (Object fields) -> Just fields; _ -> Nothing
     standard fields = case Fields.lookup "standard" fields of
         Just (Object chosen) -> case Fields.lookup "kind" chosen of
@@ -152,12 +166,59 @@ uncovered method document =
         Just (Array entries) -> [Text.unpack premise | Object entry <- toList entries, Just (String premise) <- [Fields.lookup "premise" entry]]
         _ -> []
 
-readWorkload :: FilePath -> IO U.Domain
-readWorkload path = do
+bindings :: L.Path -> Value -> Check [(Program.Source, Measurement.Binding)]
+bindings path found =
+    L.list path found `andThen` \values ->
+        traverse (\(index, entry) -> binding (L.item path index) entry) (zip [0 ..] values) `andThen` \bound ->
+            if length (nub (map fst bound)) == length bound then value bound else problem "invalid-value" (L.render path) "Each program source is bound once"
+  where
+    binding entryPath entry =
+        L.object entryPath entry `andThen` \fields ->
+            L.only entryPath ["kind", "source", "field"] fields
+                *> ( (\kind name observed -> (kind name, Measurement.ObservedField observed))
+                        <$> (named fields entryPath "kind" `andThen` source (L.child entryPath "kind"))
+                        <*> named fields entryPath "source"
+                        <*> (named fields entryPath "field" `andThen` field (L.child entryPath "field"))
+                   )
+    named fields parent name = L.field "missing-decision" parent fields name `andThen` L.text "missing-decision" (L.child parent name)
+    source at kind = case kind of
+        "semantic" -> value Program.Semantic
+        "operational" -> value Program.Operational
+        "logical_random" -> value Program.LogicalRandom
+        _ -> problem "invalid-value" (L.render at) "Expected semantic, operational or logical_random"
+    field at name = case [chosen | chosen <- [minBound .. maxBound :: Measurement.Field], show chosen == name] of
+        [chosen] -> value chosen
+        _ -> problem "invalid-value" (L.render at) ("Expected an observed field: " ++ intercalate ", " (map show [minBound .. maxBound :: Measurement.Field]))
+
+readWorkload :: Bool -> FilePath -> IO U.Domain
+readWorkload answered path = do
     present <- doesFileExist path
     unless present (refuse format [Problem "artifact-missing" "declaration:artifacts.workload" (path ++ " does not exist")])
-    document <- Bytes.readFile path >>= either (\found -> refuse format [Problem "artifact-invalid" ("artifact:" ++ path) found]) pure . Workload.decode
-    either (\found -> refuse format [Problem "artifact-invalid" ("artifact:" ++ path) ("The workload does not form an exact-decimal domain: " ++ show found)]) pure (Decimal.domain document)
+    bytes <- Bytes.readFile path
+    let invalid found = refuse format [Problem "artifact-invalid" ("artifact:" ++ path) found]
+    if answered
+        then do
+            document <- either invalid pure (Workload.decode bytes)
+            either (\found -> invalid ("The workload does not form an exact-decimal domain: " ++ show found)) pure (Decimal.domain document)
+        else do
+            document <- either invalid pure (Workload.decodeOf @Cohort.Ungraded bytes)
+            either (\found -> invalid ("The workload does not form an ungraded domain: " ++ show found)) pure (Inputs.ungraded document)
+
+readMethod :: FilePath -> (Bytes.ByteString -> Measurement.MethodSpec) -> IO Measurement.Method
+readMethod path specified = do
+    present <- doesFileExist path
+    unless present (refuse format [Problem "artifact-missing" "declaration:artifacts.measurement" (path ++ " does not exist")])
+    program <- Bytes.readFile path
+    case Measurement.prepare (specified program) of
+        Right method -> pure method
+        Left (Measurement.InvalidProgram found) -> refuse format [Problem "artifact-invalid" ("artifact:" ++ path) ("The measurement program does not load: " ++ show found)]
+        Left (Measurement.UnboundSources sources) -> invalid "bindings" ("The program reads sources that no binding supplies: " ++ show (toList sources))
+        Left (Measurement.UnreadBindings sources) -> invalid "bindings" ("Bindings supply sources that the program does not read: " ++ show (toList sources))
+        Left (Measurement.MistypedField source field expected) -> invalid "bindings" ("The program reads " ++ show source ++ " as " ++ show expected ++ ", which " ++ show field ++ " is not")
+        Left (Measurement.UndeclaredOutput found) -> invalid "sink" ("The program does not emit exactly one number to the declared sink and specification; it emits " ++ show found)
+        Left found -> refuse format [Problem "invalid-value" "declaration:decisions.scoring" ("The declared method is not valid: " ++ show found)]
+  where
+    invalid field text = refuse format [Problem "invalid-value" ("declaration:decisions.scoring." ++ field) text]
 
 readPolicy :: String -> FilePath -> IO Policy.Description
 readPolicy name path = do
@@ -189,7 +250,7 @@ declaration document =
         L.only top ["format", "artifacts", "decisions"] fields
             *> formatted fields
             *> ( L.field "missing-decision" top fields "artifacts" `andThen` L.object artifactsPath `andThen` \artifacts ->
-                    L.only artifactsPath ["workload", "reference_policy", "candidate_policy", "learner_policy"] artifacts
+                    L.only artifactsPath ["workload", "reference_policy", "candidate_policy", "learner_policy", "measurement"] artifacts
                         *> ( L.field "missing-decision" top fields "decisions" `andThen` L.object decisionsPath `andThen` \decisions ->
                                 decided artifacts decisions
                            )
@@ -208,21 +269,21 @@ declaration document =
     said decisions name = decision decisions name `andThen` L.text "missing-decision" (L.child decisionsPath name)
     decided artifacts decisions =
         L.only decisionsPath ["purpose", "scoring", "context_tokens", "quality", "requirements", "protocols", "reliance"] decisions
-            *> scoring decisions
             *> ( build
-                    <$> artifact artifacts "workload"
+                    <$> (decision decisions "scoring" `andThen` scored artifacts `andThen` measured decisions)
+                    <*> artifact artifacts "workload"
                     <*> artifact artifacts "reference_policy"
                     <*> artifact artifacts "candidate_policy"
                     <*> optionalArtifact artifacts "learner_policy"
                     <*> said decisions "purpose"
                     <*> (decision decisions "context_tokens" `andThen` L.positive (L.child decisionsPath "context_tokens"))
-                    <*> (decision decisions "quality" `andThen` quality)
                     <*> (decision decisions "requirements" `andThen` requirements)
                     <*> (decision decisions "protocols" `andThen` protocolsOf)
                     <*> (decision decisions "reliance" `andThen` reliances)
                )
-    build workloadPath referencePath candidatePath learnerPath purposeText contextTokens (lossValue, lossReview) (numericalValues, invarianceValues, requirementReview) (freeze, isolation, selection) relied =
+    build (chosen, scoringReview, lossValue, lossReview) workloadPath referencePath candidatePath learnerPath purposeText contextTokens (numericalValues, invarianceValues, requirementReview) (freeze, isolation, selection) relied =
         Declaration
+            chosen
             workloadPath
             referencePath
             candidatePath
@@ -232,16 +293,48 @@ declaration document =
             (object ["numerical" .= numericalValues, "loss" .= lossValue, "invariance" .= invarianceValues])
             (freeze, isolation, selection)
             relied
-            ( [("declaration:decisions.purpose", "Use: " ++ purposeText), ("declaration:decisions.scoring", "Each response is scored by exact-decimal: loss 0 when its final line states the expected number, 1 otherwise or when truncated."), ("declaration:decisions.context_tokens", "Every prompt with its response limit must fit in " ++ show contextTokens ++ " tokens.")]
+            ( [("declaration:decisions.purpose", "Use: " ++ purposeText), ("declaration:decisions.scoring", scoringReview), ("declaration:decisions.context_tokens", "Every prompt with its response limit must fit in " ++ show contextTokens ++ " tokens.")]
                 ++ lossReview
                 ++ requirementReview
                 ++ [("declaration:decisions.reliance[" ++ show index ++ "]", authority entry ++ " vouches for " ++ premise entry ++ " on the basis of " ++ show (basis entry) ++ ".") | (index, entry) <- zip [0 :: Int ..] relied]
             )
-    scoring decisions =
-        let scoringPath = L.child decisionsPath "scoring"
-         in decision decisions "scoring" `andThen` L.object scoringPath `andThen` \found ->
-                L.only scoringPath ["method"] found
-                    *> (L.field "missing-decision" scoringPath found "method" `andThen` L.text "missing-decision" (L.child scoringPath "method") `andThen` \name -> if name == "exact-decimal" then value () else problem "unsupported" (L.render (L.child scoringPath "method")) "exact-decimal is the only supported scoring method")
+    scoringPath = L.child decisionsPath "scoring"
+    scored artifacts found =
+        L.object scoringPath found `andThen` \fields ->
+            L.field "missing-decision" scoringPath fields "method" `andThen` L.text "missing-decision" (L.child scoringPath "method") `andThen` \case
+                "exact-decimal" -> L.only scoringPath ["method"] fields *> unread artifacts *> value (ExactDecimal, "Each response is scored by exact-decimal: loss 0 when its final line states the expected number, 1 otherwise or when truncated.")
+                "none" -> L.only scoringPath ["method"] fields *> unread artifacts *> value (Unmeasured, "No response is measured; the decision covers the numerical and invariance requirements only.")
+                "declared" ->
+                    L.only scoringPath ["method", "sink", "specification", "bindings", "lower", "upper", "orientation", "meaning"] fields
+                        *> ( declare
+                                <$> artifact artifacts "measurement"
+                                <*> described fields scoringPath "sink"
+                                <*> described fields scoringPath "specification"
+                                <*> (L.field "missing-decision" scoringPath fields "bindings" `andThen` bindings (L.child scoringPath "bindings"))
+                                <*> (L.field "missing-decision" scoringPath fields "lower" `andThen` L.rational (L.child scoringPath "lower"))
+                                <*> (L.field "missing-decision" scoringPath fields "upper" `andThen` L.rational (L.child scoringPath "upper"))
+                                <*> (described fields scoringPath "orientation" `andThen` orientation)
+                                <*> described fields scoringPath "meaning"
+                           )
+                _ -> problem "unsupported" (L.render (L.child scoringPath "method")) "Expected exact-decimal, declared or none"
+    unread artifacts = case L.optionalField artifacts "measurement" of
+        Nothing -> value ()
+        Just _ -> problem "invalid-value" (L.render (L.child artifactsPath "measurement")) "Only a declared scoring method reads a measurement program"
+    declare path sinkName outputName bound lowerValue upperValue direction meaningText =
+        ( Declared path (\program -> Measurement.MethodSpec program (Map.fromList bound) sinkName outputName lowerValue upperValue direction meaningText)
+        , "Each response is measured by " ++ outputName ++ ", the program in " ++ path ++ " (" ++ meaningText ++ "), with values from " ++ exact lowerValue ++ " to " ++ exact upperValue ++ " where " ++ (case direction of Measurement.IncreasingLoss -> "higher"; Measurement.DecreasingLoss -> "lower") ++ " values are worse."
+        )
+    orientation name = case name of
+        "increasing_loss" -> value Measurement.IncreasingLoss
+        "decreasing_loss" -> value Measurement.DecreasingLoss
+        _ -> problem "invalid-value" (L.render (L.child scoringPath "orientation")) "Expected increasing_loss or decreasing_loss"
+    measured decisions (chosen, scoringReview) =
+        let qualityPath = L.child decisionsPath "quality"
+         in case (chosen, L.optionalField decisions "quality") of
+                (Unmeasured, Nothing) -> value (chosen, scoringReview, Null, [])
+                (Unmeasured, Just _) -> problem "invalid-value" (L.render qualityPath) "A contract without a measurement declares no quality budgets"
+                (_, Nothing) -> problem "missing-decision" (L.render qualityPath) "A measured contract needs quality budgets"
+                (_, Just found) -> (\(lossValue, lossReview) -> (chosen, scoringReview, lossValue, lossReview)) <$> quality found
     quality found =
         let qualityPath = L.child decisionsPath "quality"
          in L.object qualityPath found `andThen` \fields ->

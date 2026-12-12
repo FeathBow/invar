@@ -8,6 +8,7 @@ module Invar.Spec.Measurement (
     Method,
     Measurement,
     Error (..),
+    fieldType,
     prepare,
     specification,
     measure,
@@ -23,6 +24,7 @@ import Data.ByteString (ByteString)
 import Data.Char (isSpace)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
+import Data.Set (Set)
 import Invar.Spec.Artifact qualified as Artifact
 import Invar.Spec.Evaluate qualified as Evaluate
 import Invar.Spec.Program qualified as Program
@@ -65,6 +67,10 @@ data Error
     | InvalidProgram Artifact.LoadError
     | InvalidInputs Evaluate.Error
     | BindingInventoryMismatch
+    | UnboundSources (Set Program.Source)
+    | UnreadBindings (Set Program.Source)
+    | MistypedField Program.Source Field Program.Type
+    | UndeclaredOutput [(String, String, Program.Type)]
     | UnexpectedOutput [Evaluate.Emission]
     | OutsideRange Rational Rational Rational
     deriving (Eq, Show)
@@ -74,6 +80,13 @@ prepare spec = do
     unless (lower spec < upper spec) (Left (InvalidMethod "measurement range must have positive width"))
     when (any (all isSpace) [sink spec, outputSpecification spec, meaning spec]) (Left (InvalidMethod "measurement declaration must name its output and meaning"))
     checked <- either (Left . InvalidProgram) Right (Artifact.load (program spec))
+    let declared = Artifact.inputs checked
+        unbound = Map.keysSet (Map.difference declared (bindings spec))
+        unread = Map.keysSet (Map.difference (bindings spec) declared)
+    unless (null unbound) (Left (UnboundSources unbound))
+    unless (null unread) (Left (UnreadBindings unread))
+    sequence_ [Left (MistypedField source field expected) | (source, ObservedField field) <- Map.toList (bindings spec), Just expected <- [Map.lookup source declared], fieldType field /= expected]
+    unless (Artifact.outputs checked == [(sink spec, outputSpecification spec, Program.NumberType)]) (Left (UndeclaredOutput (Artifact.outputs checked)))
     pure (Method spec checked)
 
 specification :: Method -> MethodSpec
@@ -105,3 +118,14 @@ emission (Measurement _ _ output _ _) = output
 
 method :: Measurement -> MethodSpec
 method (Measurement spec _ _ _ _) = spec
+
+fieldType :: Field -> Program.Type
+fieldType field = case field of
+    Response -> Program.SequenceType Program.TokenType
+    Truncated -> Program.BooleanType
+    Tokens -> Program.SequenceType Program.TokenType
+    BehaviorWords -> Program.SequenceType Program.BitsType
+    PromptLength -> Program.TokenType
+    Prompt -> Program.SequenceType Program.TokenType
+    Seed -> Program.NumberType
+    Horizon -> Program.TokenType

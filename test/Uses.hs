@@ -4,15 +4,19 @@ module Uses (uses) where
 
 import Calls (change, field, wire)
 import Control.Monad (forM_)
-import Data.Aeson (Value (..), eitherDecodeStrict, encode)
+import Data.Aeson (Value (..), eitherDecodeStrict, encode, object, toJSON, (.=))
 import Data.ByteString.Char8 qualified as Bytes
 import Data.ByteString.Lazy qualified as Lazy
+import Data.Either (isLeft)
 import Data.List.NonEmpty qualified as NonEmpty
+import Data.Map.Strict qualified as Map
 import Data.Ratio ((%))
 import Hedgehog
+import Invar.Cohort qualified as Cohort
 import Invar.Numerical qualified as N
 import Invar.Use qualified as U
 import Invar.Use.Decimal qualified as Decimal
+import Invar.Use.Inputs qualified as Inputs
 import Invar.Workload qualified as Workload
 import UseFixture qualified as F
 
@@ -25,6 +29,7 @@ uses =
         , ("truncated correct-looking answers retain loss one", once truncation)
         , ("complete inventory rejects missing duplicate and unexpected cases", once inventory)
         , ("the same prompt cannot inflate independent units or repeat seeds", once questions)
+        , ("an ungraded workload declares inputs without parameters", once ungraded)
         , ("workload answers and source records are part of the scope", once scopes)
         , ("declared task inputs must match admitted generation", once correspondence)
         , ("unsuccessful malformed and reused executions fail observation", once executions)
@@ -78,6 +83,19 @@ questions = do
         case Decimal.domain document of
             Left _ -> success
             Right _ -> failure
+
+ungraded :: PropertyT IO ()
+ungraded = do
+    document <- evalEither (Workload.decodeOf @Cohort.Ungraded (declared F.trials))
+    domain <- evalEither (Inputs.ungraded document)
+    assert (all (Map.null . U.parameters) (U.declaredInputs domain))
+    assert (isLeft (Workload.decodeOf @Cohort.Ungraded (Lazy.toStrict (encode (F.workloadValue F.trials)))))
+    reused <- evalEither (Workload.decodeOf @Cohort.Ungraded (declared (case F.trials of a : b : rest -> a : b {F.seed = 1} : rest; rest -> rest)))
+    assert (isLeft (Inputs.ungraded reused))
+  where
+    declared values = Lazy.toStrict (encode (toJSON [object ["tasks" .= map task values, "order" .= positions values, "delivery" .= positions values]]))
+    positions values = [0 .. length values - 1]
+    task value = object ["name" .= F.name value, "prompt" .= F.prompt value, "tokens" .= (8 :: Int), "temperature" .= (0.8 :: Double), "seed" .= F.seed value]
 
 scopes :: PropertyT IO ()
 scopes = do
