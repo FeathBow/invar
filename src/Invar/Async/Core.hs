@@ -115,7 +115,7 @@ restart state confirmed = do
         (Nothing, _) -> pure (done state)
         (Just (update, attempt), Just (target, Committing chosen)) | target == update && chosen == attempt -> pure (done state ++ [update])
         _ -> Left InvalidRecovery
-    let kept = Map.filterWithKey (\request _ -> maybe False (`elem` published) (owner (plan state) request)) (completedResults state)
+    let kept = completedResults state
     pure (advance (State (plan state) Map.empty (used state) (Map.keysSet kept) Map.empty kept Map.empty published Nothing (attempts state) Nothing (exchanges state) Set.empty))
 
 issued :: State -> Natural

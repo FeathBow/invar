@@ -1,7 +1,7 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Invar.Async.Replay (Declaration (..), Method (..), Status (..), Outcome (..), Learned (..), Evidence, Floors (..), Replayed, replay, resume, state, versions, statuses, learned, evidence, teacherReadings, floors, reserved, unended, loaded, committing, trajectories, execution, report, frames, admittedUnder) where
+module Invar.Async.Replay (Declaration (..), Method (..), Status (..), Outcome (..), Learned (..), Evidence, Floors (..), Replayed, replay, resume, state, versions, statuses, learned, evidence, teacherReadings, rollouts, floors, reserved, unended, loaded, committing, trajectories, execution, report, frames, admittedUnder) where
 
 import Control.Monad (foldM, forM_, unless, when, zipWithM)
 import Data.Aeson (Object, Value (..), withObject)
@@ -100,7 +100,7 @@ frames = Trace.records . execution
 data Floors = Floors {identity :: Natural, numbered :: Natural, epoch :: Natural, attempt :: Natural}
     deriving (Eq, Show)
 
-data Replayed grade = Replayed {state :: Core.State, versions :: Map Natural (String, String, Policy.Description), statuses :: Map V.Binding (Natural, Status), learned :: Map (Natural, Natural) Learned, evidence :: Map Natural (Evidence grade), teacherReadings :: Map V.Binding L.Reading, reserved :: [Natural], unended :: [Natural], loaded :: Map Natural (Entry.Role, [Object]), floors :: Floors}
+data Replayed grade = Replayed {state :: Core.State, versions :: Map Natural (String, String, Policy.Description), statuses :: Map V.Binding (Natural, Status), learned :: Map (Natural, Natural) Learned, evidence :: Map Natural (Evidence grade), teacherReadings :: Map V.Binding L.Reading, rollouts :: Map Natural Replay.Logged, reserved :: [Natural], unended :: [Natural], loaded :: Map Natural (Entry.Role, [Object]), floors :: Floors}
 
 data Life = Running | Ended (Maybe Transcript.Outcome)
     deriving (Eq)
@@ -648,7 +648,9 @@ restarted fold observed = do
     let (published, committing') = case confirmedPublication of
             Just (Update update, Attempt tried, chosen) -> (Map.insert (update + 1) chosen (generations fold), Map.insert (update + 1) (update, tried) (committers fold))
             Nothing -> (generations fold, committers fold)
-    pure (fold {core = next, generations = published, committers = committing', latest = Map.empty, requested = dispatches commands, processes = Map.map (\(Process chosen place used life) -> Process chosen place used (if life == Running then Ended Nothing else life)) (processes fold)}, commands)
+    let retainedRequests = Set.fromList [request | Request request <- Map.keys (Core.results next)]
+        latest' = Map.filterWithKey (\request _ -> Set.member request retainedRequests) (latest fold)
+    pure (fold {core = next, generations = published, committers = committing', latest = latest', requested = dispatches commands, processes = Map.map (\(Process chosen place used life) -> Process chosen place used (if life == Running then Ended Nothing else life)) (processes fold)}, commands)
 
 settle :: (C.Grade grade) => Declaration grade -> Fold grade -> Natural -> Either String (Fold grade)
 settle declared fold number = case Map.lookup number (inferences fold) of
@@ -658,9 +660,16 @@ settle declared fold number = case Map.lookup number (inferences fold) of
     _ -> pure fold
 
 summarize :: Fold grade -> Replayed grade
-summarize fold = Replayed (core fold) published classified attempted committed (Map.map fst (readings fold)) (Map.keys (processes fold)) [number | (number, Process _ _ _ Running) <- Map.toList (processes fold)] (Map.intersectionWith (\(Process chosen _ _ _) loading -> (chosen, map Framing.fields loading)) (processes fold) (prefixes fold)) (Floors next numbers (epochs fold) (Core.issued (core fold)))
+summarize fold = Replayed (core fold) published classified attempted committed (Map.map fst (readings fold)) retained (Map.keys (processes fold)) [number | (number, Process _ _ _ Running) <- Map.toList (processes fold)] (Map.intersectionWith (\(Process chosen _ _ _) loading -> (chosen, map Framing.fields loading)) (processes fold) (prefixes fold)) (Floors next numbers (epochs fold) (Core.issued (core fold)))
   where
     published = Map.map (\(Generation chosen learnerDigest described) -> (chosen, learnerDigest, described)) (generations fold)
+    retained =
+        Map.fromList
+            [ (request, logged)
+            | (bound, Right logged) <- Map.toList (products fold)
+            , Map.member bound (completed fold)
+            , Just (request, _, _) <- [Map.lookup bound (calls fold)]
+            ]
     classified = Map.mapWithKey (\bound (request, _, _) -> (request, status bound)) (calls fold)
     status bound
         | Just digest <- Map.lookup bound (completed fold) = Completed digest

@@ -96,7 +96,7 @@ preparedFrom document = do
         batch <- R.run driver sessions {R.definition = C.Definition (L.policy settings) tasks} >>= F.require
         planned <- F.require (L.prepare settings batch)
         first' <- F.prepare base (0, V.ordinal members) planned
-        retry <- F.prepare base (1, V.ordinal (2 * members + 1)) planned
+        retry <- F.prepare base (1, V.ordinal (members + 1)) planned
         pure (F.process (base </> "replies") first', F.process (base </> "replies") retry)
     (firstLearner, retryLearner) <- evalEither learners
     let copying index = unlines ["output=\"${4#--output=}\"", "mkdir -p \"$output\" || exit 24", unwords (["cp"] ++ [quote (base </> ("update" ++ show (index :: Int)) </> name) | name <- ["adapter.safetensors", "learner.pt", "gradients.safetensors", "probabilities.json"]] ++ ["\"$output\"", "|| exit 25"])]
@@ -433,10 +433,13 @@ retriedHistory = do
     fixture <- ran
     let members = membersOf fixture
     checked <- retriedRun fixture
+    uninterrupted <- finishedRun fixture
+    length (History.generations checked) === length (History.generations uninterrupted)
+    History.finalPolicy checked === History.finalPolicy uninterrupted
     recorded <- attempts checked
     map (parseEither (withObject "attempt" (\fields -> (,) <$> fields .: "attempt" <*> fields .: "outcome"))) recorded === [Right (0 :: Int, object ["concluded" .= True]), Right (1, object ["committed" .= (1 :: Int)])]
-    map (parseEither (withObject "attempt" (.: "consumed"))) recorded === [Right (map binding [0 .. members - 1]), Right (map binding [members + 1 .. 2 * members])]
-    History.identities checked === 2 * members + 2
+    map (parseEither (withObject "attempt" (.: "consumed"))) recorded === [Right (map binding [0 .. members - 1]), Right (map binding [0 .. members - 1])]
+    History.identities checked === members + 2
 
 confirmedHistory :: PropertyT IO ()
 confirmedHistory = do
@@ -485,7 +488,7 @@ refusedHistories = do
     evalIO $ do
         lines' <- journaled copy
         Bytes.writeFile (copy </> "journal.jsonl") (Char.unlines [line | line <- lines', either (const True) (not . restarting) (decoded line)])
-    refusedHistory fixture copy "A request is dispatched without the core's dispatch command"
+    refusedHistory fixture copy "An attempt is journaled under a number the core did not assign"
   where
     restarting Entry.Restarted {} = True
     restarting _ = False
@@ -514,4 +517,4 @@ failedHistory = do
     kept exitless (\case Entry.Finished number _ -> number `notElem` failedLearner; _ -> True)
     inspected fixture exitless >>= evalEither >>= outcomes >>= (=== [Right (0, ["incomplete"]), Right (1, ["committed"])])
     kept unrestarted (\case Entry.Restarted {} -> False; _ -> True)
-    refusedHistory fixture unrestarted "A request is dispatched without the core's dispatch command"
+    refusedHistory fixture unrestarted "An attempt is journaled under a number the core did not assign"
