@@ -6,4 +6,4 @@ import Invar.Learn.Protocol qualified as P
 
 -- Reject: [GHC-01928]
 forge :: P.Permit
-forge = P.Permit
+forge = P.Permit undefined undefined undefined undefined

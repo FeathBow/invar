@@ -5,5 +5,5 @@ module UseMeasurement where
 
 import Invar.Use.Measurement
 
-forge :: Rational -> Measurement
-forge = Measurement
+forge :: Measurement
+forge = Measurement undefined undefined undefined undefined undefined

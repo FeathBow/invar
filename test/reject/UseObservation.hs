@@ -5,5 +5,5 @@ module UseObservation where
 
 import Invar.Use
 
-forge :: Scope -> Observed
-forge selected = Observed selected []
+forge :: Observed
+forge = Observed undefined undefined undefined

@@ -6,4 +6,4 @@ import Invar.Async.Replay qualified as Replay
 
 -- Reject: [GHC-01928]
 forge :: Replay.Evidence grade
-forge = Replay.Evidence
+forge = Replay.Evidence undefined undefined undefined undefined undefined

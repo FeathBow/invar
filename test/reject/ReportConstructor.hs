@@ -6,4 +6,4 @@ import Invar.Evaluation qualified as Evaluation
 
 -- Reject: [GHC-01928]
 forge :: Evaluation.Report
-forge = Evaluation.Report "input" "log" (Evaluation.Run "policy" 0) Evaluation.Unbound []
+forge = Evaluation.Report undefined undefined undefined undefined undefined undefined

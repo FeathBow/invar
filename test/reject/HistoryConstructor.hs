@@ -6,4 +6,4 @@ import Invar.History qualified as History
 
 -- Reject: [GHC-01928]
 forge :: History.Checked
-forge = History.Checked
+forge = History.Checked undefined undefined undefined undefined undefined undefined undefined undefined undefined
