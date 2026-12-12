@@ -6,4 +6,4 @@ import Invar.Score qualified as S
 
 -- Reject: [GHC-01928]
 forge :: S.Permit
-forge = S.Permit
+forge = S.Permit undefined undefined undefined undefined undefined undefined undefined

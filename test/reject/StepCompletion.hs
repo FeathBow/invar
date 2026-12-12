@@ -7,4 +7,4 @@ module StepCompletion (forged) where
 import Invar.Async.Completion (Completion (..))
 
 forged :: Completion
-forged = Completion 0 "consumed" "before" "after"
+forged = Completion undefined undefined undefined undefined undefined undefined

@@ -5,5 +5,5 @@ module UseScope where
 
 import Invar.Use
 
-forge :: ScopeId -> Scope
-forge identity = Scope identity "workload" "records" []
+forge :: Scope
+forge = Scope undefined undefined undefined undefined

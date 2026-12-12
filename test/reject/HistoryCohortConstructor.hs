@@ -6,4 +6,4 @@ import Invar.History.Cohort qualified as Cohort
 
 -- Reject: [GHC-01928]
 forge :: Cohort.Checked
-forge = Cohort.Checked
+forge = Cohort.Checked undefined undefined undefined

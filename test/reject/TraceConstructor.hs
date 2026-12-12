@@ -6,4 +6,4 @@ import Invar.History.Trace qualified as Trace
 
 -- Reject: [GHC-01928]
 forge :: Trace.Checked
-forge = Trace.Checked
+forge = Trace.Checked undefined undefined undefined undefined

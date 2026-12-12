@@ -6,4 +6,4 @@ import Invar.Spec.Artifact qualified as Artifact
 
 -- Reject: [GHC-01928]
 forge :: Artifact.Checked
-forge = Artifact.Checked mempty (const (Right []))
+forge = Artifact.Checked undefined undefined undefined undefined
