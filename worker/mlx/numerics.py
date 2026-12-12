@@ -7,12 +7,21 @@ from mlx_lm.tuner.lora import LoRALinear
 
 from worker.mlx import cache as mlx_cache
 from worker.mlx.attention import QUERY_TOKENS, SPLIT_QUERIES, QueryAttention
-from worker.mlx.projection import BITS, GROUP_SIZE, MINIMUM_COLUMNS, MODE, PHYSICAL_ROWS, SPLIT_ROWS, ColumnLoRALinear, RowLinear
+from worker.mlx.projection import (BITS, GROUP_SIZE, MINIMUM_COLUMNS, MODE, PHYSICAL_ROWS, SPLIT_ROWS, ColumnLoRALinear, RowEmbedding,
+                                    RowLinear)
 from worker.mlx import recurrence as mlx_recurrence
 
 
 def qualified(implementation):
     return implementation.__module__ + "." + implementation.__qualname__
+
+
+QUANTIZED = (nn.QuantizedLinear, nn.QuantizedEmbedding)
+
+
+def represented(*inventories):
+    return all((module.bits, module.group_size, module.mode) == (BITS, GROUP_SIZE, MODE)
+               for modules in inventories for module in modules.values())
 
 
 def inventory(model, family):
@@ -23,20 +32,21 @@ def inventory(model, family):
 class Profile:
     name: str
     linear: type
+    embedding: type
     lora: type
     attention: type
 
     def families(self):
-        return ((nn.QuantizedLinear, self.linear), (LoRALinear, self.lora), (Qwen3NextAttention, self.attention))
+        return ((nn.QuantizedLinear, self.linear), (nn.QuantizedEmbedding, self.embedding), (LoRALinear, self.lora),
+                (Qwen3NextAttention, self.attention))
 
     def install(self, model):
         replacements = tuple((inventory(model, family), family, selected) for family, selected in self.families())
         for modules, family, _ in replacements:
             if not (modules or family is LoRALinear) or any(type(module) is not family for module in modules.values()):
                 raise TypeError("Native numerical installation requires the pinned module inventory")
-        for module in replacements[0][0].values():
-            if (module.bits, module.group_size, module.mode) != (BITS, GROUP_SIZE, MODE):
-                raise ValueError("Native numerical installation requires affine4/group64 projections")
+        if not represented(replacements[0][0], replacements[1][0]):
+            raise ValueError("Native numerical installation requires affine4/group64 projections")
         for modules, _, selected in replacements:
             for module in modules.values():
                 object.__setattr__(module, "__class__", selected)
@@ -52,8 +62,7 @@ class Profile:
             modules = inventory(model, family)
             if not (modules or family is LoRALinear) or any(type(module) is not selected for module in modules.values()):
                 raise TypeError("Actual native arithmetic differs from the selected numerical profile")
-            if family is nn.QuantizedLinear and any((module.bits, module.group_size, module.mode) != (BITS, GROUP_SIZE, MODE)
-                                                   for module in modules.values()):
+            if family in QUANTIZED and not represented(modules):
                 raise ValueError("Actual native projections differ from the declared affine4/group64 representation")
             observed[qualified(selected)] = sorted(modules)
         caches = model.make_cache()
@@ -76,6 +85,7 @@ class Profile:
                 **({"attention_stock_queries": SPLIT_QUERIES} if self.attention is QueryAttention else {})}
 
 
-PRIMARY = Profile(name="independent-native-rows/v8", linear=RowLinear, lora=ColumnLoRALinear,
+PRIMARY = Profile(name="independent-native-rows/v9", linear=RowLinear, embedding=RowEmbedding, lora=ColumnLoRALinear,
                   attention=QueryAttention)
-NATIVE = Profile(name="native-library-arithmetic/v4", linear=nn.QuantizedLinear, lora=LoRALinear, attention=Qwen3NextAttention)
+NATIVE = Profile(name="native-library-arithmetic/v4", linear=nn.QuantizedLinear, embedding=nn.QuantizedEmbedding, lora=LoRALinear,
+                 attention=Qwen3NextAttention)
