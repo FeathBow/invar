@@ -26,6 +26,7 @@ import Invar.Worker qualified as W
 import Invar.Workload qualified as Workload
 import Numeric.Natural (Natural)
 import Store (workspace)
+import System.Directory (doesPathExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.Timeout (timeout)
@@ -41,6 +42,7 @@ sessions =
         , ("each request is reported when dispatched to a session and each result after its check", once observed)
         , ("a session without requests opens no transcript, and every opened transcript learns its outcome", once transcribed)
         , ("an ungraded cohort runs through the same driver and its samples carry no score", once ungraded)
+        , ("a retained trajectory from another policy is refused before any missing request is launched", once retainedPolicy)
         ]
   where
     once = withTests 1 . property
@@ -210,6 +212,21 @@ transcribed = do
     sortOn fst outcomes === [(slot, Transcript.Exited ExitSuccess Transcript.Complete) | slot <- [0 .. members - 1]]
     launched <- evalIO (readFile (root </> "launched"))
     length (lines launched) === fromIntegral members
+
+retainedPolicy :: PropertyT IO ()
+retainedPolicy = do
+    firstRoot <- workspace
+    secondRoot <- workspace
+    first <- optionsWith firstRoot 1 0 (replicate 64 'a', Nothing)
+    second <- optionsWith secondRoot 1 0 (replicate 64 'b', Nothing)
+    trajectories <- evalIO (R.withDriver (\driver -> fmap (map R.trajectory . R.samples) <$> R.run driver first)) >>= evalEither
+    let kept = [(index, executed) | (index, executed) <- zip [0 ..] trajectories, index /= 0]
+    outcome <- evalIO (R.withDriver (\driver -> void <$> R.runSelected driver R.silent second [0] kept))
+    case outcome of
+        Left (R.Admission (C.RequestMismatch _)) -> pure ()
+        Left problem -> annotateShow problem >> failure
+        Right _ -> annotate "A trajectory of another policy was admitted" >> failure
+    evalIO (doesPathExist (secondRoot </> "launched")) >>= (=== False)
 
 ungraded :: PropertyT IO ()
 ungraded = do

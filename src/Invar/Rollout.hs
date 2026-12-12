@@ -6,6 +6,7 @@ module Invar.Rollout (Driver, Mode (..), OptionsOf (..), Options, Observer (..),
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
 import Control.Exception (SomeException, finally, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Monad (void)
 import Data.Bifunctor (first)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sort, sortOn)
@@ -86,16 +87,18 @@ runSelected driver@(Driver lock _ _ _) observer options missing kept = case C.wi
             indices = sort (missing ++ map fst kept)
         if indices /= [0 .. count - 1]
             then pure (Left (Admission C.IncompleteCohort))
-            else case traverse (memberAt members count) missing of
+            else case traverse (retainedAt members count) kept of
                 Left problem -> pure (Left problem)
-                Right selected -> withMVar lock $ \() -> do
-                    base <- reserve driver count
-                    completed <- execute driver observer options (base, selected)
-                    pure $ do
-                        done <- completed
-                        let observed = Map.fromList [(index, (observation, executed)) | (index, observation, executed) <- done]
-                        recorded <- traverse (recordedAt members kept observed) [0 .. count - 1]
-                        finish (definition options) cohort recorded
+                Right _ -> case traverse (memberAt members count) missing of
+                    Left problem -> pure (Left problem)
+                    Right selected -> withMVar lock $ \() -> do
+                        base <- reserve driver count
+                        completed <- execute driver observer options (base, selected)
+                        pure $ do
+                            done <- completed
+                            let observed = Map.fromList [(index, (observation, executed)) | (index, observation, executed) <- done]
+                            recorded <- traverse (recordedAt members kept observed) [0 .. count - 1]
+                            finish (definition options) cohort recorded
     ) of
     Left problem -> pure (Left (Declaration problem))
     Right action -> action
@@ -103,6 +106,9 @@ runSelected driver@(Driver lock _ _ _) observer options missing kept = case C.wi
     memberAt members count index
         | index < count = Right (index, members !! fromIntegral index)
         | otherwise = Left (Dispatch "A selected request names no task")
+    retainedAt members count (index, executed)
+        | index < count = void (first Admission (C.record (members !! fromIntegral index) executed))
+        | otherwise = Left (Admission C.IncompleteCohort)
     recordedAt members retained observed index = case Map.lookup index observed of
         Just (observation, executed) -> pure (index, observation, executed)
         Nothing -> case lookup index retained of
