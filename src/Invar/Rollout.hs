@@ -1,14 +1,18 @@
 {-# LANGUAGE RoleAnnotations #-}
 {-# LANGUAGE TypeFamilies #-}
 
-module Invar.Rollout (Driver, Mode (..), OptionsOf (..), Options, Observer (..), BatchOf, Batch, SampleOf, Sample, Error (..), withDriver, withConfiguredDriver, withRecordedDriver, run, runObserved, silent, samples, delivered, name, group, trajectory, reward, scored) where
+module Invar.Rollout (Driver, Mode (..), OptionsOf (..), Options, Observer (..), BatchOf, Batch, SampleOf, Sample, Error (..), withDriver, withConfiguredDriver, withRecordedDriver, run, runObserved, runKept, silent, samples, delivered, name, group, trajectory, reward, scored) where
 
 import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar (newEmptyMVar, newMVar, putMVar, readMVar, withMVar)
 import Control.Exception (SomeException, finally, mask, onException, throwIO, try, uninterruptibleMask_)
+import Control.Monad (unless)
 import Data.Bifunctor (first)
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import Data.List (sortOn)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Invar.Cohort qualified as C
 import Invar.Infer.Batch qualified as Batch
 import Invar.Infer.Invocation qualified as I
@@ -43,7 +47,7 @@ data SampleOf grade = Sample (C.TaskOf grade) Trajectory (C.Assessment grade)
 
 type Sample = SampleOf C.Graded
 
-data Error = Declaration C.Error | Scheduling S.Error | Dispatch String | Preparation I.Error | Execution W.Failure | Admission C.Error
+data Error = Declaration C.Error | Scheduling S.Error | Dispatch String | Preparation I.Error | Execution W.Failure | Admission C.Error | Reused
     deriving (Eq, Show)
 
 withDriver :: (forall scope. Driver scope -> IO result) -> IO result
@@ -72,34 +76,50 @@ run :: (C.Grade grade) => Driver scope -> OptionsOf grade -> IO (Either Error (B
 run driver = runObserved driver silent
 
 runObserved :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> IO (Either Error (BatchOf scope grade))
-runObserved driver observer options = case C.withCohort (definition options) (collect driver observer options) of
+runObserved driver observer options = runKept driver observer options Map.empty
+
+runKept :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> Map Natural Trajectory -> IO (Either Error (BatchOf scope grade))
+runKept driver observer options kept = case C.withCohort (definition options) (collect driver observer options kept) of
     Left problem -> pure (Left (Declaration problem))
     Right action -> action
 
-collect :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> C.CohortOf cohort grade -> IO (Either Error (BatchOf scope grade))
-collect driver@(Driver lock _ _ _) observer options cohort = case planning of
+collect :: (C.Grade grade) => Driver scope -> Observer -> OptionsOf grade -> Map Natural Trajectory -> C.CohortOf cohort grade -> IO (Either Error (BatchOf scope grade))
+collect driver@(Driver lock _ _ _) observer options kept cohort = case planning of
     Left problem -> pure (Left problem)
-    Right (plan, selected) -> withMVar lock $ \() -> do
-        let count = fromIntegral (length selected)
-        base <- reserve driver count
-        completed <- execute driver observer options (base, selected)
+    Right (plan, retained, selected) -> do
+        let held = [Trajectory.binding executed | (_, _, executed) <- retained]
+        completed <-
+            if null selected
+                then pure ([] <$ distinct held)
+                else withMVar lock $ \() -> do
+                    base <- reserve driver (fromIntegral (length (C.members cohort)))
+                    execute driver observer options held (base, selected)
         pure $ do
             values <- completed
-            supplied <- first Scheduling (S.deliver plan [(index, (observed, executed)) | (index, observed, executed) <- values])
+            supplied <- first Scheduling (S.deliver plan [(index, (observed, executed)) | (index, observed, executed) <- retained ++ values])
             finish (definition options) cohort [(index, observed, executed) | (index, (observed, executed)) <- supplied]
   where
     planning = do
         let members = C.members cohort
         plan <- first Scheduling (S.prepare (fromIntegral (length members)) (order options) (delivery options))
-        selected <- first Scheduling (S.execute plan members)
-        pure (plan, selected)
+        ordered <- first Scheduling (S.execute plan members)
+        retained <- traverse (recorded ordered) (Map.toList kept)
+        pure (plan, retained, [chosen | chosen@(index, _) <- ordered, Map.notMember index kept])
+    recorded ordered (index, executed) = do
+        member <- maybe (Left (Scheduling S.MemberMismatch)) Right (lookup index ordered)
+        observed <- first Admission (C.record member executed)
+        pure (index, observed, executed)
 
-execute :: (C.Grade grade) => Driver driver -> Observer -> OptionsOf grade -> (Natural, [(Natural, C.MemberOf scope grade)]) -> IO (Either Error [(Natural, C.ObservationOf scope grade, Trajectory)])
-execute driver@(Driver _ _ pool recorded) observer options (base, selected) = case prepared of
+execute :: (C.Grade grade) => Driver driver -> Observer -> OptionsOf grade -> [V.Binding] -> (Natural, [(Natural, C.MemberOf scope grade)]) -> IO (Either Error [(Natural, C.ObservationOf scope grade, Trajectory)])
+execute driver@(Driver _ _ pool recorded) observer options held (base, selected) = case prepared of
     Left problem -> pure (Left problem)
     Right (calls, workers) -> dispatch calls workers `finally` mapM_ Resident.flush pool
   where
-    prepared = (,) <$> traverse (prepareCall base) selected <*> runners driver options
+    prepared = do
+        calls <- traverse (prepareCall base) selected
+        distinct (held ++ map I.binding calls)
+        workers <- runners driver options
+        pure (calls, workers)
     dispatch _ [] = pure (Left (Dispatch "At least one session is required"))
     dispatch calls [single] = do
         returned <- started single 0 (pure Transcript.standard) (zip selected calls)
@@ -145,6 +165,12 @@ runners (Driver _ _ pool _) options = case (mode options, pool) of
     (Batched, Nothing) -> Right [finite (W.runBatchedSession, overlay) | overlay <- sessions options]
   where
     finite (launch, overlay) = Finite (launch ((worker options) {W.environment = overlay}) (reference options))
+
+distinct :: [V.Binding] -> Either Error ()
+distinct bindings = unless (unique V.boundCall && unique V.boundAttempt && unique V.boundInstance) (Left Reused)
+  where
+    unique :: (Ord value) => (V.Binding -> value) -> Bool
+    unique field = Set.size (Set.fromList (map field bindings)) == length bindings
 
 prepareCall :: Natural -> (Natural, C.MemberOf scope grade) -> Either Error I.Call
 prepareCall base (index, member) =

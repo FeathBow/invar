@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Scores (scores, fixtureFor, fixtureWith, changeObservation, nativeExecutionValue, transformersExecutionValue) where
+module Scores (scores, fixtureFor, fixtureWith, answered, changeObservation, nativeExecutionValue, transformersExecutionValue) where
 
 import Calls (change, field, request, wire)
 import Control.Monad (forM_)
@@ -54,19 +54,24 @@ fixtureWith configure original target = do
     targetPlan <- evalEither (Infer.prepare target)
     planned <- evalEither (Score.prepare (Inference.source source) (Score.targetOf targetPlan) >>= configure)
     call <- evalEither (Score.bind (V.Binding (V.CallId 20) (V.AttemptId 21) (V.Instance 22)) planned)
-    envelope <- evalEither (eitherDecodeStrict (Score.input call))
     sourceLoaded <- case filter ((== String "loaded_adapter") . field "stage") original of
         Object loaded : _ -> pure (Object (Fields.delete "scope" loaded))
         _ -> failure
+    events <- answered sourceLoaded (target, (field "model" sourceLoaded, field "revision" sourceLoaded)) (planned, call) (Inference.describe source, Inference.result source)
+    pure (call, events)
+
+-- The events a score process answers a call with: the target's load, the consumption of the call, and a score whose words are the source's own behavior words.
+answered :: Value -> (Infer.Request, (Value, Value)) -> (Score.Plan, Score.Call) -> (Value, Result.Result) -> PropertyT IO [Value]
+answered sourceLoaded (target, (model, revision)) (planned, call) (described, sourceResult) = do
+    envelope <- evalEither (eitherDecodeStrict (Score.input call))
     let bound = field "binding" envelope
         image = Infer.image target
         loaded =
             foldr
                 (uncurry change)
                 sourceLoaded
-                [("binding", bound), ("load", field "load" envelope), ("image", object ["artifact" .= Bytes.unpack (Load.artifact image), "profile" .= Bytes.unpack (Load.profile image)]), ("requested", toJSON (Infer.artifact target)), ("consumed", toJSON (Infer.artifact target)), ("tokenizer", toJSON (Infer.tokenizer target)), ("coordinates", Tokens.coordinates), ("base", toJSON (Infer.base target)), ("assembly", toJSON (Infer.assembly target))]
+                [("binding", bound), ("load", field "load" envelope), ("image", object ["artifact" .= Bytes.unpack (Load.artifact image), "profile" .= Bytes.unpack (Load.profile image)]), ("requested", toJSON (Infer.artifact target)), ("consumed", toJSON (Infer.artifact target)), ("tokenizer", toJSON (Infer.tokenizer target)), ("coordinates", Tokens.coordinates), ("base", toJSON (Infer.base target)), ("assembly", toJSON (Infer.assembly target)), ("model", model), ("revision", revision)]
         consumed = change "stage" (String "consumed") envelope
-        sourceResult = Inference.result source
         (prefix, response) = splitAt (fromIntegral (Result.promptLength sourceResult)) (Result.tokens sourceResult)
         observed =
             object
@@ -74,8 +79,8 @@ fixtureWith configure original target = do
                 , "role" .= String "cached_behavior_cross_score"
                 , "use_admission" .= String "not_evaluated"
                 , "source_inspection_sha256" .= Score.sourceDigest planned
-                , "source" .= Inference.describe source
-                , "target" .= object ["adapter" .= Infer.artifact target, "tokenizer" .= Infer.tokenizer target, "base" .= Infer.base target, "assembly" .= Infer.assembly target, "model" .= field "model" sourceLoaded, "revision" .= field "revision" sourceLoaded, "numerics" .= String "test-profile"]
+                , "source" .= described
+                , "target" .= object ["adapter" .= Infer.artifact target, "tokenizer" .= Infer.tokenizer target, "base" .= Infer.base target, "assembly" .= Infer.assembly target, "model" .= model, "revision" .= revision, "numerics" .= String "test-profile"]
                 , "request" .= field "request" envelope
                 , "prefix_tokens" .= prefix
                 , "response_tokens" .= response
@@ -85,7 +90,7 @@ fixtureWith configure original target = do
                 , "implementation" .= object ["sources_sha256" .= object ["unit-fixture" .= Text.replicate 64 "a"], "packages" .= object ["fixture" .= String "v1"]]
                 ]
         result = object ["stage" .= String "score_result", "binding" .= bound, "observation" .= observed]
-    pure (call, [loaded, consumed, object ["stage" .= String "verify_before"], object ["stage" .= String "cross_score"], object ["stage" .= String "verify_after"], result])
+    pure [loaded, consumed, object ["stage" .= String "verify_before"], object ["stage" .= String "cross_score"], object ["stage" .= String "verify_after"], result]
 
 sourceInputs :: PropertyT IO ()
 sourceInputs = do

@@ -35,6 +35,7 @@ events =
         , ("a reply is authorized only while its step is open", withTests 1 (property authorization))
         , ("a completion counts only for the exchange and plan its attempt was bound to", withTests 1 (property foreign'))
         , ("a restart commits only the recording attempt a durable publication confirms, and otherwise redoes its update", withTests 1 (property confirmation))
+        , ("a restart keeps admitted results of unpublished updates and asks only for requests that are missing", withTests 1 (property retention))
         , ("a different result for a completed request is a conflict", withTests 1 (property conflict))
         ]
 
@@ -100,6 +101,7 @@ data World = World
     , winners :: Map Update Attempt
     , published :: [Update]
     , windows :: Natural
+    , retentions :: Natural
     , crash :: Bool
     , fuel :: Int
     }
@@ -145,11 +147,12 @@ interleavings = do
     actions <- forAll (Gen.list (Range.linear 0 80) action)
     crash <- forAll Gen.bool
     let (initial, commands) = C.start chosen
-        world = World chosen initial [] (Map.fromList [(worker, Epoch 0) | worker <- workers]) (Map.fromList [(worker, Epoch 0) | worker <- workers]) Map.empty 0 [] Map.empty Map.empty [] 0 False 20000
+        world = World chosen initial [] (Map.fromList [(worker, Epoch 0) | worker <- workers]) (Map.fromList [(worker, Epoch 0) | worker <- workers]) Map.empty 0 [] Map.empty Map.empty [] 0 0 False 20000
     connected <- foldM' world [Connected worker (Epoch 0) | worker <- workers]
     performed <- perform (enqueue connected commands) actions
     finished <- drain performed {crash = crash}
     cover 20 "a restart fell between a commit and its receipt" (windows finished > 0)
+    cover 20 "a restart kept results of an unpublished update" (retentions finished > 0)
     C.committed (core finished) === P.updates chosen
     C.results (core finished) === Map.fromList [(request, digest request (P.version chosen update)) | update <- P.updates chosen, Just (Declared members _) <- [P.declared chosen update], request <- members]
     forM_ (P.updates chosen) $ \update -> do
@@ -211,8 +214,11 @@ perform world (next : rest) = do
             let confirmed = [(update, attempt) | update <- published world, update `notElem` C.committed (core world), Just attempt <- [Map.lookup update (winners world)]]
             (recovered, commands) <- evalEither (C.restart (core world) (listToMaybe confirmed))
             C.committed recovered === published world
-            let raised = Map.map (\(Epoch epoch) -> Epoch (epoch + 1)) (issued world)
-                restarted = enqueue world {core = recovered, restarts = restarts world + 1, windows = windows world + (if null window then 0 else 1), epochs = raised, issued = raised, bindings = Map.empty} commands
+            C.results recovered === C.results (core world)
+            [request | Dispatch request _ <- commands, Map.member request (C.results recovered)] === []
+            let unpublished = [request | request <- Map.keys (C.results recovered), Just update <- [P.owner (plan world) request], update `notElem` C.committed recovered]
+                raised = Map.map (\(Epoch epoch) -> Epoch (epoch + 1)) (issued world)
+                restarted = enqueue world {core = recovered, restarts = restarts world + 1, windows = windows world + (if null window then 0 else 1), retentions = retentions world + (if null unpublished then 0 else 1), epochs = raised, issued = raised, bindings = Map.empty} commands
             foldl (\acted (worker, epoch) -> acted >>= \current -> feed current (restarts current) (Connected worker epoch)) (pure restarted) (Map.toList (epochs restarted))
     perform updated {fuel = fuel updated - 1} rest
 
@@ -448,11 +454,24 @@ confirmation = do
     following === [Dispatch (Request 1) (Version 1)]
     (redone, again) <- evalEither (C.restart recording Nothing)
     C.committed redone === []
-    again === [Dispatch (Request 0) (Version 0)]
+    again === [Send (Update 0) (Attempt 1)]
+    C.learning redone === Just (Update 0, Loading (Attempt 1))
+    C.results redone === Map.singleton (Request 0) "r0"
     C.exchanged redone === C.exchanged recording
     C.restart recording (Just (Update 0, Attempt 1)) === Left InvalidRecovery
     C.restart recording (Just (Update 1, Attempt 0)) === Left InvalidRecovery
     C.step recording (Abandoned (Update 0) (Attempt 0)) === Left (UncertainCommit (Update 0) (Attempt 0))
+
+retention :: PropertyT IO ()
+retention = do
+    chosen <- evalEither (P.prepare 0 [Declared [Request 0, Request 1] [[Request 0, Request 1]]])
+    let (initial, _) = C.start chosen
+    connected <- evalEither (run initial [Connected (Worker 0) (Epoch 0)])
+    partial <- evalEither (run connected [Started (Worker 0) (Epoch 0) (Request 0), Completed (Worker 0) (Epoch 0) (Request 0) "r0"])
+    (kept, missing) <- evalEither (C.restart partial Nothing)
+    C.results kept === Map.singleton (Request 0) "r0"
+    missing === [Dispatch (Request 1) (Version 0)]
+    C.learning kept === Nothing
 
 conflict :: PropertyT IO ()
 conflict = do

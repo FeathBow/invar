@@ -1,3 +1,4 @@
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 module Replays (replays) where
@@ -398,6 +399,9 @@ altered = do
         Entry.Happened (Entry.Completed _ _ request digest) -> do
             [status | (chosen, status) <- Map.elems (Replay.statuses result), chosen == request] === [Replay.Stored digest]
             length [() | (_, Replay.Completed _) <- Map.elems (Replay.statuses result)] === fromIntegral (members run) - 1
+            assert (Map.notMember (Request request) (Core.results (Replay.state result)))
+            (_, commands) <- evalEither (Core.restart (Replay.state result) Nothing)
+            assert (any (\case Core.Dispatch (Request chosen) _ -> chosen == request; _ -> False) commands)
         _ -> failure
     Core.learning (Replay.state result) === Nothing
 
@@ -613,8 +617,8 @@ redispatched = do
         reconnected = [Entry.Restarted [], Entry.Opened 0 1, Entry.Happened (Entry.Connected 0 1)]
     case (started, completed) of
         (Entry.Happened (Entry.Started _ _ request), Entry.Happened (Entry.Completed _ _ finishedRequest digest)) -> do
-            refused "without a call dispatched since the last restart" (Replay.replay (declaration run) (recording ++ reconnected ++ [Entry.Happened (Entry.Started 0 1 request)]) (transcripts run))
-            refused "without a call dispatched since the last restart" (Replay.replay (declaration run) (recording ++ reconnected ++ [Entry.Happened (Entry.Completed 0 1 finishedRequest digest)]) (transcripts run))
+            refused "another worker or epoch" (Replay.replay (declaration run) (recording ++ reconnected ++ [Entry.Happened (Entry.Started 0 1 request)]) (transcripts run))
+            refused "another worker or epoch" (Replay.replay (declaration run) (recording ++ reconnected ++ [Entry.Happened (Entry.Completed 0 1 finishedRequest digest)]) (transcripts run))
             refused "another worker or epoch" (replayOf run {entries = map (\recorded -> if recorded == started then Entry.Happened (Entry.Started 1 0 request) else recorded) (entries run)})
         _ -> failure
 
@@ -700,7 +704,7 @@ restarts = do
     redone <- evalEither (restarted recording [])
     Core.committed (Replay.state redone) === []
     Map.member 1 (Replay.versions redone) === False
-    Replay.floors redone === Replay.Floors (members run + 1) 2 1 1
+    Replay.floors redone === Replay.Floors (members run + 1) 2 1 2
     _ <- evalEither (restarted (entries run) [generation])
     refused "differs from the attempt that recorded it" (restarted recording [generation {Entry.learner = replicate 64 'c'}])
     refused "differs from the attempt that recorded it" (restarted recording [generation {Entry.description = initial}])
@@ -709,7 +713,7 @@ restarts = do
     refused "without a recorded attempt" (restarted staging [generation])
     refused "not consecutive" (restarted recording [generation {Entry.version = 2}])
     reopened <- firstOf [recorded | recorded@Entry.Dispatched {} <- entries run]
-    refused "has ended" (Replay.replay (declaration run) (recording ++ [Entry.Restarted [], reopened]) (transcripts run))
+    refused "dispatched without the core's dispatch command" (Replay.replay (declaration run) (recording ++ [Entry.Restarted [], reopened]) (transcripts run))
     current <- firstOf [recorded | recorded@(Entry.Happened Entry.Current {}) <- entries run]
     let interrupted = through current (entries run) ++ [Entry.Restarted [], Entry.Attempted 0 1 (V.ordinal (members run + 1)) (learnerProcess run)]
     refused "another role or one that has ended" (Replay.replay (declaration run) interrupted (transcripts run))

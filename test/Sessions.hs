@@ -1,6 +1,6 @@
 {-# LANGUAGE OverloadedStrings #-}
 
-module Sessions (sessions, setup, options, optionsFrom, optionsWith, workload, workloads) where
+module Sessions (sessions, execution, arrival, setup, setupAt, options, optionsFrom, optionsWith, workload, workloads) where
 
 import BatchCalls (prepared, quote, session)
 import Calls qualified as Fixture
@@ -11,6 +11,7 @@ import Data.Aeson (Value (..), encode, object, (.=))
 import Data.ByteString.Lazy qualified as Lazy
 import Data.IORef (atomicModifyIORef', newIORef, readIORef)
 import Data.List (sort, sortOn)
+import Data.Map.Strict qualified as Map
 import Data.Maybe (isNothing)
 import Data.Word (Word32)
 import Hedgehog
@@ -26,6 +27,7 @@ import Invar.Worker qualified as W
 import Invar.Workload qualified as Workload
 import Numeric.Natural (Natural)
 import Store (workspace)
+import System.Directory (doesPathExist)
 import System.Exit (ExitCode (..))
 import System.FilePath ((</>))
 import System.Timeout (timeout)
@@ -41,6 +43,9 @@ sessions =
         , ("each request is reported when dispatched to a session and each result after its check", once observed)
         , ("a session without requests opens no transcript, and every opened transcript learns its outcome", once transcribed)
         , ("an ungraded cohort runs through the same driver and its samples carry no score", once ungraded)
+        , ("a cohort with kept trajectories runs only its missing requests and delivers the same samples in the declared order", once retained)
+        , ("a kept trajectory from another policy is refused before any missing request is launched", once contradicted)
+        , ("kept trajectories that share a call identity with each other or with a call the driver issues are refused before any request is launched", once reused)
         ]
   where
     once = withTests 1 . property
@@ -58,17 +63,20 @@ assignment :: Int -> [[Natural]]
 assignment count = [[execution !! position | position <- [0 .. fromIntegral members - 1], position `mod` count == slot] | slot <- [0 .. count - 1]]
 
 setup :: Int -> Natural -> (String, Maybe String) -> PropertyT IO ([(V.Call, [Value])], C.Definition)
-setup count offset (policy, scoring) = do
+setup count = setupAt (assignment count)
+
+setupAt :: [[Natural]] -> Natural -> (String, Maybe String) -> PropertyT IO ([(V.Call, [Value])], C.Definition)
+setupAt picked offset (policy, scoring) = do
     let chosen = Fixture.request {I.artifact = policy}
     (_, served) <- Fixture.setupWith chosen
     planned <- evalEither (I.prepare chosen)
     expected <- evalEither (Reward.decimal "#### 12")
     let events = [maybe event (\digest -> Fixture.change "reference" (object ["adapter" .= digest, "bits" .= referenceBits]) event) (if Fixture.field "stage" event == String "result" then scoring else Nothing) | event <- served]
-    calls <- traverse (\(index, previous) -> prepared planned events (offset + index) (fmap (offset +) previous)) (concatMap chain (assignment count))
+    calls <- traverse (\(index, previous) -> prepared planned events (offset + index) (fmap (offset +) previous)) (concatMap chain picked)
     let tasks = [C.Task ("member" ++ show index) planned (C.Graded "group" expected) | index <- [0 .. members - 1]]
     pure (calls, C.Definition policy tasks)
   where
-    chain picked = zip picked (Nothing : map Just picked)
+    chain queue = zip queue (Nothing : map Just queue)
 
 referenceBits :: [Word32]
 referenceBits = [0xbf400000, 0xbe000000]
@@ -81,13 +89,13 @@ workloads count = Workload.decode (Lazy.toStrict (encode (replicate (fromIntegra
   where
     task index = object ["name" .= ("member" ++ show index), "group" .= ("group" :: String), "prompt" .= I.prompt Fixture.request, "tokens" .= I.tokens Fixture.request, "temperature" .= I.temperature Fixture.request, "seed" .= I.seed Fixture.request, "answer" .= ("#### 12" :: String)]
 
-script :: FilePath -> [(V.Call, [Value])] -> Int -> String
-script root calls count =
+script :: FilePath -> [(V.Call, [Value])] -> [[Natural]] -> String
+script root calls picked =
     unlines (opening ++ branches ++ ["*) exit 31;;", "esac"])
   where
     opening = ["printf '%s\\n' launched >> " ++ quote (root </> "launched"), "case \"${INVAR_TEST_SESSION:-single}\" in"]
-    branches = [tag slot ++ ") " ++ session root chosen ++ "exit 0;;" | (slot, chosen) <- zip [0 :: Int ..] (grouped calls (assignment count))]
-    tag slot = if count == 1 then "single" else show slot
+    branches = [tag slot ++ ") " ++ session root chosen ++ "exit 0;;" | (slot, chosen) <- zip [0 :: Int ..] (grouped calls picked)]
+    tag slot = if length picked == 1 then "single" else show slot
     grouped remaining (chosen : rest) = let (here, later) = splitAt (length chosen) remaining in here : grouped later rest
     grouped _ [] = []
 
@@ -98,10 +106,14 @@ optionsFrom :: FilePath -> Int -> Natural -> PropertyT IO R.Options
 optionsFrom root count offset = optionsWith root count offset (I.artifact Fixture.request, Nothing)
 
 optionsWith :: FilePath -> Int -> Natural -> (String, Maybe String) -> PropertyT IO R.Options
-optionsWith root count offset served = do
-    (calls, definition) <- setup count offset served
-    let path = root </> ("session" ++ show count ++ "from" ++ show offset ++ ".sh")
-    evalIO (writeFile path (script root calls count))
+optionsWith root count offset = optionsAt root ("session" ++ show count ++ "from" ++ show offset ++ ".sh") (assignment count) offset
+
+optionsAt :: FilePath -> FilePath -> [[Natural]] -> Natural -> (String, Maybe String) -> PropertyT IO R.Options
+optionsAt root name picked offset served = do
+    (calls, definition) <- setupAt picked offset served
+    let path = root </> name
+        count = length picked
+    evalIO (writeFile path (script root calls picked))
     let worker = W.Worker "/bin/sh" path root "unused" [] Nothing
         overlays = if count == 1 then [[]] else [[("INVAR_TEST_SESSION", show slot)] | slot <- [0 .. count - 1]]
     pure R.Options {R.worker = worker, R.mode = R.Serial, R.sessions = overlays, R.definition = definition, R.order = execution, R.delivery = arrival, R.reference = Nothing}
@@ -210,6 +222,57 @@ transcribed = do
     sortOn fst outcomes === [(slot, Transcript.Exited ExitSuccess Transcript.Complete) | slot <- [0 .. members - 1]]
     launched <- evalIO (readFile (root </> "launched"))
     length (lines launched) === fromIntegral members
+
+retained :: PropertyT IO ()
+retained = do
+    root <- workspace
+    whole <- options root 1
+    resumed <- optionsAt root "kept.sh" [[4, 1, 2]] members (I.artifact Fixture.request, Nothing)
+    log' <- evalIO (newIORef [])
+    let observer = R.Observer (\_ requests -> atomicModifyIORef' log' (\reports -> (reports ++ map fst requests, ()))) (\_ _ -> pure ())
+    outcome <- evalIO $ R.withDriver $ \driver -> do
+        produced <- R.run driver whole
+        case produced of
+            Left problem -> pure (Left problem)
+            Right batch -> fmap (\again -> (project batch, project again, R.delivered again)) <$> R.runKept driver observer resumed (Map.fromList [(index, R.trajectory (R.samples batch !! fromIntegral index)) | index <- [0, 3]])
+    (original, again, delivered) <- evalEither outcome
+    again === original
+    delivered === map B.ordinal [7, 9, 0, 6, 3]
+    evalIO (readIORef log') >>= (=== [4, 1, 2])
+    launched <- evalIO (readFile (root </> "launched"))
+    length (lines launched) === 2
+  where
+    project batch = (map R.name (R.samples batch), map R.reward (R.samples batch), map (Trajectory.behaviorBits . R.trajectory) (R.samples batch))
+
+contradicted :: PropertyT IO ()
+contradicted = do
+    firstRoot <- workspace
+    secondRoot <- workspace
+    first <- optionsWith firstRoot 1 0 (replicate 64 'a', Nothing)
+    second <- optionsWith secondRoot 1 0 (replicate 64 'b', Nothing)
+    trajectories <- evalIO (R.withDriver (\driver -> fmap (map R.trajectory . R.samples) <$> R.run driver first)) >>= evalEither
+    let others = Map.fromList [(index, executed) | (index, executed) <- zip [0 ..] trajectories, index /= 0]
+    outcome <- evalIO (R.withDriver (\driver -> void <$> R.runKept driver R.silent second others))
+    case outcome of
+        Left (R.Admission (C.RequestMismatch _)) -> pure ()
+        Left problem -> annotateShow problem >> failure
+        Right _ -> annotate "A trajectory of another policy was admitted" >> failure
+    evalIO (doesPathExist (secondRoot </> "launched")) >>= (=== False)
+
+reused :: PropertyT IO ()
+reused = do
+    root <- workspace
+    whole <- options root 1
+    trajectories <- evalIO (R.withDriver (\driver -> fmap (map R.trajectory . R.samples) <$> R.run driver whole)) >>= evalEither
+    sampled <- case trajectories of
+        executed : _ -> pure executed
+        [] -> failure
+    forM_ [Map.fromList [(index, sampled) | index <- [0 .. 4]], Map.fromList [(index, sampled) | index <- [0 .. 3]], Map.singleton 3 sampled] $ \kept -> do
+        directory <- workspace
+        chosen <- options directory 1
+        outcome <- evalIO (R.withDriver (\driver -> void <$> R.runKept driver R.silent chosen kept))
+        outcome === Left R.Reused
+        evalIO (doesPathExist (directory </> "launched")) >>= (=== False)
 
 ungraded :: PropertyT IO ()
 ungraded = do
