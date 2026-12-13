@@ -39,8 +39,12 @@ module Invar.Paths (
     provenanceName,
     measure,
     measureAll,
+    compareWords,
+    budget,
+    holds,
     judge,
     describeGap,
+    differenceValue,
 ) where
 
 import Prelude hiding (words)
@@ -363,9 +367,16 @@ checkedPair (left, right)
     | input left /= input right = Left (InputDiffer (input left) (input right))
     | path left /= path right = Left (PathDiffer (path left) (path right))
     | rule left /= rule right = Left (RuleDiffer (rule left) (rule right))
-    | length (words left) /= length (words right) = Left (LengthDiffer (fromIntegral (length (words left))) (fromIntegral (length (words right))))
-    | null (words left) = Left EmptyPath
-    | otherwise = traverse checked (zip3 [0 ..] (words left) (words right))
+    | otherwise = checkedWords (words left) (words right)
+
+compareWords :: [Word32] -> [Word32] -> Either Problem Gap
+compareWords left right = checkedWords left right >>= summarizePairs
+
+checkedWords :: [Word32] -> [Word32] -> Either Problem [(Word32, Word32)]
+checkedWords left right
+    | length left /= length right = Left (LengthDiffer (fromIntegral (length left)) (fromIntegral (length right)))
+    | null left = Left EmptyPath
+    | otherwise = traverse checked (zip3 [0 ..] left right)
   where
     checked (index, leftWord, rightWord)
         | admissible leftWord && admissible rightWord = Right (leftWord, rightWord)
@@ -402,30 +413,28 @@ differenceValue PositiveInfinity = object ["kind" .= ("positive_infinity" :: Tex
 implementationId :: Text -> String -> String -> ImplementationId
 implementationId role base assembly = ImplementationId (SHA256.hash (Canonical.encode (Canonical.Object (Map.fromList [("format", Canonical.Text "invar-path-implementation-v1"), ("role", Canonical.Text role), ("base", text base), ("assembly", text assembly)]))))
 
+budget :: Relation -> Maybe Rational
+budget SameWords = Nothing
+budget (PerTokenLogGapWithin value) = Just value
+budget (PathLogRatioWithin value) = Just value
+
+holds :: Relation -> Gap -> Bool
+holds SameWords gap = identical gap == tokens gap
+holds (PerTokenLogGapWithin limit) gap = within limit (largest gap)
+holds (PathLogRatioWithin limit) gap = within limit (ratio gap)
+
 judge :: Claim -> Observation -> Observation -> Judgement
 judge claim left right
     | input left /= input right = Insufficient (InputDiffer (input left) (input right))
     | path left /= path right = Insufficient (PathDiffer (path left) (path right))
     | rule left /= rule right = Insufficient (RuleDiffer (rule left) (rule right))
     | not (comparable left right) = Insufficient (ForwardDiffer (forward left) (forward right))
-    | invalid (relation claim) = Insufficient (InvalidBudget (budget (relation claim)))
+    | Just value <- budget (relation claim), value < 0 = Insufficient (InvalidBudget value)
     | otherwise = case measure left right of
         Left problem -> Insufficient problem
-        Right gap -> decide gap
+        Right gap -> if holds (relation claim) gap then Satisfied gap else Violated gap
   where
     comparable learner engine = valid (forward learner) && valid (forward engine) && forward learner == forward engine
-    invalid (PerTokenLogGapWithin value) = value < 0
-    invalid (PathLogRatioWithin value) = value < 0
-    invalid SameWords = False
-    budget (PerTokenLogGapWithin value) = value
-    budget (PathLogRatioWithin value) = value
-    budget SameWords = 0
-    decide gap = case relation claim of
-        SameWords -> verdict (identical gap == tokens gap) gap
-        PerTokenLogGapWithin limit -> verdict (within limit (largest gap)) gap
-        PathLogRatioWithin limit -> verdict (within limit (ratio gap)) gap
-    verdict True gap = Satisfied gap
-    verdict False gap = Violated gap
 
 policyDifference :: Relation -> Observation -> Observation -> Bool
 policyDifference relation left right =
@@ -435,11 +444,7 @@ policyDifference relation left right =
         && valid (forward left)
         && valid (forward right)
         && forward left /= forward right
-        && not (invalid relation)
-  where
-    invalid (PerTokenLogGapWithin value) = value < 0
-    invalid (PathLogRatioWithin value) = value < 0
-    invalid SameWords = False
+        && all (>= 0) (budget relation)
 
 within :: Rational -> Difference -> Bool
 within _ PositiveInfinity = False

@@ -239,7 +239,7 @@ encoding = do
     contract <- contractFor supplied
     let relations =
             [N.SameTokens, N.SameBehaviorBits, N.SameTermination, N.PrefixLogRatioWithin (1 % 7), N.PathLogRatioWithin (1 % 9), N.ModelSubstitution]
-                ++ [N.ScoredPathLogRatioWithin side (1 % 11) | side <- [N.Reference, N.Candidate]]
+                ++ [N.ScoredPath side relation | side <- [N.Reference, N.Candidate], relation <- [P.SameWords, P.PerTokenLogGapWithin (1 % 19), P.PathLogRatioWithin (1 % 11)]]
                 ++ [N.FullVocabularyKLWithin side direction (1 % 13) | side <- [N.Reference, N.Candidate], direction <- [N.ReferenceToCandidate, N.CandidateToReference]]
                 ++ [N.SamePathWords side | side <- [N.Reference, N.Candidate]]
                 ++ [N.PerTokenLogGapWithin side (1 % 15) | side <- [N.Reference, N.Candidate]]
@@ -487,10 +487,11 @@ trainingPaths = do
     case U.admit negative (established negative observed) of
         U.Undetermined problems -> assert (U.InvalidContract "negative path budget" `elem` problems)
         unexpected -> annotateShow unexpected >> failure
-    let negativeScored = within {U.criterion = (U.criterion within) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPathLogRatioWithin N.Candidate (-1)) [] "Scored path only"]}}
-    case U.admit negativeScored (established negativeScored observed) of
-        U.Undetermined problems -> assert (U.InvalidContract "negative path budget" `elem` problems)
-        unexpected -> annotateShow unexpected >> failure
+    forM_ [P.PerTokenLogGapWithin (-1), P.PathLogRatioWithin (-1)] $ \relation -> do
+        let negativeScored = within {U.criterion = (U.criterion within) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPath N.Candidate relation) [] "Scored path only"]}}
+        case U.admit negativeScored (established negativeScored observed) of
+            U.Undetermined problems -> assert (U.InvalidContract "negative path budget" `elem` problems)
+            unexpected -> annotateShow unexpected >> failure
     let negativeProbe = within {U.criterion = (U.criterion within) {U.numericalRequirements = [U.NumericalRequirement (N.FullVocabularyKLWithin N.Candidate N.ReferenceToCandidate (-1)) [0] "Probe only"]}}
     case U.admit negativeProbe (established negativeProbe observed) of
         U.Undetermined problems -> assert (U.InvalidContract "negative path budget" `elem` problems)

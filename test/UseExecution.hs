@@ -2,6 +2,7 @@
 
 module UseExecution (useExecution) where
 
+import Control.Monad (forM_)
 import Data.List (sort)
 import Data.Map.Strict qualified as Map
 import Data.Ratio ((%))
@@ -9,6 +10,7 @@ import Hedgehog
 import Hedgehog.Gen qualified as Gen
 import Hedgehog.Range qualified as Range
 import Invar.Numerical qualified as N
+import Invar.Paths qualified as P
 import Invar.Use qualified as U
 import Invar.Use.Execution qualified as E
 import UseAdmission (contractFor)
@@ -48,13 +50,14 @@ collectionCoverage :: PropertyT IO ()
 collectionCoverage = do
     supplied <- F.fixture F.trials
     base <- contractFor supplied
-    let scored = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPathLogRatioWithin N.Candidate (1 % 2)) [] "score only"]}}
-        scorer = E.Scorer "vllm" "worker" "config" "adapter"
+    let scorer = E.Scorer "vllm" "worker" "config" "adapter"
         complete = E.Collection [N.Candidate] [] (Map.fromList [(N.Reference, scorer), (N.Candidate, scorer)])
-    E.collectionProblems scored E.emptyCollection /== []
-    E.collectionProblems scored complete === []
-    E.collectionProblems scored (E.Collection [N.Candidate] [] Map.empty) /== []
-    E.collectionProblems scored (E.Collection [N.Reference, N.Candidate] [] (Map.fromList [(N.Reference, scorer), (N.Candidate, scorer)])) /== []
+    forM_ [P.SameWords, P.PerTokenLogGapWithin (1 % 2), P.PathLogRatioWithin (1 % 2)] $ \relation -> do
+        let scored = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.ScoredPath N.Candidate relation) [] "score only"]}}
+        E.collectionProblems scored E.emptyCollection /== []
+        E.collectionProblems scored complete === []
+        E.collectionProblems scored (E.Collection [N.Candidate] [] Map.empty) /== []
+        E.collectionProblems scored (E.Collection [N.Reference, N.Candidate] [] (Map.fromList [(N.Reference, scorer), (N.Candidate, scorer)])) /== []
     let probed = base {U.criterion = (U.criterion base) {U.numericalRequirements = [U.NumericalRequirement (N.FullVocabularyKLWithin N.Candidate N.ReferenceToCandidate (1 % 2)) [0, 1] "probe only"]}}
         probedCollection = E.Collection [] [E.ProbePlan N.Candidate [0, 1]] (Map.fromList [(N.Reference, scorer), (N.Candidate, scorer)])
     E.collectionProblems probed probedCollection === []

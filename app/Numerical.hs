@@ -15,6 +15,7 @@ import Data.Maybe (isJust, isNothing)
 import InferenceInput qualified
 import Invar.Infer.Observation qualified as Inference
 import Invar.Numerical qualified as N
+import Invar.Paths qualified as Paths
 import Invar.Score qualified as Score
 import Numeric.Natural (Natural)
 import Options qualified as O
@@ -218,8 +219,12 @@ selectedRelation fields = do
         "termination" -> exact N.SameTermination
         "prefix-log-ratio" -> N.PrefixLogRatioWithin <$> budget
         "path-log-ratio" -> N.PathLogRatioWithin <$> budget
-        "reference-path-log-ratio" -> N.ScoredPathLogRatioWithin N.Reference <$> budget
-        "candidate-path-log-ratio" -> N.ScoredPathLogRatioWithin N.Candidate <$> budget
+        "reference-path-words" -> exact (N.ScoredPath N.Reference Paths.SameWords)
+        "candidate-path-words" -> exact (N.ScoredPath N.Candidate Paths.SameWords)
+        "reference-path-token-log-gap" -> N.ScoredPath N.Reference . Paths.PerTokenLogGapWithin <$> budget
+        "candidate-path-token-log-gap" -> N.ScoredPath N.Candidate . Paths.PerTokenLogGapWithin <$> budget
+        "reference-path-log-ratio" -> N.ScoredPath N.Reference . Paths.PathLogRatioWithin <$> budget
+        "candidate-path-log-ratio" -> N.ScoredPath N.Candidate . Paths.PathLogRatioWithin <$> budget
         "kl-reference-candidate" -> N.FullVocabularyKLWithin <$> probeSide fields <*> pure N.ReferenceToCandidate <*> budget
         "kl-candidate-reference" -> N.FullVocabularyKLWithin <$> probeSide fields <*> pure N.CandidateToReference <*> budget
         "model-substitution" -> exact N.ModelSubstitution
@@ -239,8 +244,8 @@ options :: [OptDescr (String, String)]
 options =
     pairOptions
         ++ O.descriptions
-            [ ("relation", "tokens | behavior-bits | termination | prefix-log-ratio | path-log-ratio | reference-path-log-ratio | candidate-path-log-ratio | kl-reference-candidate | kl-candidate-reference | model-substitution")
-            , ("budget", "Exact decimal bound; log-ratio bounds are absolute values in natural-log units")
+            [ ("relation", "tokens | behavior-bits | termination | prefix-log-ratio | path-log-ratio | reference-path-words | candidate-path-words | reference-path-token-log-gap | candidate-path-token-log-gap | reference-path-log-ratio | candidate-path-log-ratio | kl-reference-candidate | kl-candidate-reference | model-substitution")
+            , ("budget", "Exact decimal bound; log-ratio and token-log-gap bounds are absolute values in natural-log units")
             ]
 
 pairOptions :: [OptDescr (String, String)]

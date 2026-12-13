@@ -54,7 +54,6 @@ import Invar.Numerical.Distribution qualified as KL
 import Invar.Paths qualified as Paths
 import Invar.Policy qualified as Policy
 import Invar.Score qualified as Score
-import Invar.Score.Output qualified as ScoreOutput
 import Invar.Spec.Evidence qualified as Evidence
 import Invar.Spec.Invocation qualified as Invocation
 import Invar.Spec.Numerical (Claim (..), Direction (..), Observed, Path (..), Problem (..), Relation (..), Scope, ScopeId, Side (..), path, scope, scopeId)
@@ -258,7 +257,8 @@ scoreValue (side, measured) =
         [ "path_source" .= show side
         , "source" .= sourceValue (S.source measured)
         , "target" .= sourceValue (S.target measured)
-        , "source_minus_target_log_ratio" .= ScoreOutput.ratioValue (S.logRatio measured)
+        , "source_minus_target_log_ratio" .= Paths.differenceValue (Paths.ratio (S.gap measured))
+        , "comparison" .= Paths.describeGap (S.gap measured)
         , "target_probability_bits" .= S.probabilityWords measured
         , "checked_observation_json" .= Bytes.unpack (S.observation measured)
         ]

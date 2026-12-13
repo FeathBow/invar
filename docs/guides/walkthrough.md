@@ -86,7 +86,7 @@ Relative paths in `execution.json` resolve from its own directory. The empty col
 }
 ```
 
-`reference-path-log-ratio` scores the reference path through the candidate implementation; `candidate-path-log-ratio` does the reverse. A `full-vocabulary-kl` requirement names the path to probe, and both implementations are probed at the requirement's frozen steps. `scores` and `probes` must match the contract; a scorer must name an existing adapter whose identity matches the declared policy. Hugging Face can score a path but records no probe, so a probe plan that names an HF scorer is refused.
+`reference-path-log-ratio` scores the reference path through the candidate implementation and bounds the absolute sum of the per-token log-probability differences; `candidate-path-log-ratio` does the reverse. `reference-path-token-log-gap` and `candidate-path-token-log-gap` bound the largest absolute per-token difference instead, and `reference-path-words` and `candidate-path-words` require identical FP32 words. A per-token bound does not grow with the response length, and differences of opposite sign do not cancel in it. A `full-vocabulary-kl` requirement names the path to probe, and both implementations are probed at the requirement's frozen steps. `scores` and `probes` must match the contract; a scorer must name an existing adapter whose identity matches the declared policy. Hugging Face can score a path but records no probe, so a probe plan that names an HF scorer is refused.
 
 On a CUDA host the plan names the `vllm` backend, `entries/vllmbatch.py` as each side's worker and the vLLM launch file as its configuration; the remaining steps are the same.
 

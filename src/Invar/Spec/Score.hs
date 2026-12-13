@@ -5,6 +5,7 @@ module Invar.Spec.Score where
 import Data.ByteString (ByteString)
 import Data.Word (Word32)
 import Invar.Infer qualified as Infer
+import Invar.Paths qualified as Paths
 import Invar.Policy.Description qualified as Policy
 import Invar.Spec.Invocation qualified as Invocation
 import Numeric.Natural (Natural)
@@ -17,9 +18,6 @@ data Source = Source
     }
     deriving (Eq, Show)
 
-data LogRatio = Finite Rational | PositiveInfinity
-    deriving (Eq, Show)
-
 data Snapshot = Snapshot {step :: Natural, massWords :: [Word32]}
     deriving (Eq, Show)
 
@@ -30,7 +28,7 @@ data Fact = Fact
     { source :: Source
     , target :: Source
     , probabilityWords :: [Word32]
-    , logRatio :: LogRatio
+    , gap :: Paths.Gap
     , observation :: ByteString
     }
     deriving (Eq, Show)
