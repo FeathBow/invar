@@ -2,23 +2,31 @@
 
 from worker import forward
 
-PEFT_PREFIXES = ("base_model.model.",)
+PEFT = "base_model.model."
+LANGUAGE = ("model.language_model.", "lm_head.")
 
 
 def checkpoint(name):
-    for prefix in PEFT_PREFIXES:
-        if name.startswith(prefix):
-            return name[len(prefix):]
-    return name
+    stored = name.removeprefix(PEFT).replace(".base_layer.", ".")
+    return stored if stored.startswith(LANGUAGE) else None
+
+
+def produced(value):
+    state = getattr(value, "quant_state", None)
+    if state is None:
+        return lambda: value
+
+    def dequantized():
+        from bitsandbytes.functional import dequantize_4bit
+
+        return dequantize_4bit(value.data, state)
+
+    return dequantized
 
 
 def entries(model):
-    selected = {}
-    for name, value in model.named_parameters(remove_duplicate=False):
-        if value.requires_grad:
-            continue
-        selected[checkpoint(name)] = value
-    return selected
+    return forward.collect((stored, produced(value)) for name, value in model.named_parameters(remove_duplicate=False)
+                           if not value.requires_grad and (stored := checkpoint(name)) is not None)
 
 
 def identity(model):

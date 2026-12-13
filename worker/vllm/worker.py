@@ -61,7 +61,7 @@ def consumed(worker, *, receipt, adapter_id):
 
 
 def identified(worker, *, receipt, adapter_id):
-    from worker.vllm.forward import identity as forward_identity
+    from worker.vllm.forward import observed
     from worker.vllm.profile import inspection
 
     resident = consumed(worker, receipt=receipt, adapter_id=adapter_id)
@@ -71,11 +71,11 @@ def identified(worker, *, receipt, adapter_id):
     model, = models
     worker._invar_observed = (frozenset({adapter_id}), models)
     return {"resident": resident, "model": asdict(model), "source": dict(policy[0].source),
-            "profile": {**profile, "forward_weights": forward_identity(native.model)}}
+            "profile": {**profile, "forward_weights": observed(worker, model.base, native.model)}}
 
 
 def identified_unadapted(worker):
-    from worker.vllm.forward import identity as forward_identity
+    from worker.vllm.forward import observed
     from worker.vllm.profile import bare
 
     processed(worker)
@@ -83,7 +83,7 @@ def identified_unadapted(worker):
     models, profile = bare(worker.model_runner, routing)
     model, = models
     worker._invar_observed = (frozenset(), models)
-    return {"model": asdict(model), "profile": {**profile, "forward_weights": forward_identity(routing)}}
+    return {"model": asdict(model), "profile": {**profile, "forward_weights": observed(worker, model.base, routing)}}
 
 
 def begin(worker, *, bindings, paths=None, probes=None):
