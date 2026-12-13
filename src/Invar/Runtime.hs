@@ -4,17 +4,17 @@
 module Invar.Runtime (Error (..), RunOf (..), Run, Interpreted (..), run, distill, resume, interpret, declarationOf, recovering) where
 
 import Control.Concurrent (forkFinally, killThread)
-import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan)
+import Control.Concurrent.Chan (Chan, newChan, readChan, writeChan, writeList2Chan)
 import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newEmptyMVar, newMVar, putMVar, readMVar, tryPutMVar, tryReadMVar)
 import Control.Exception (SomeAsyncException, bracket, finally, fromException, throwIO, try)
-import Control.Monad (forM, forM_, forever, unless, void, when)
+import Control.Monad (forM_, forever, unless, void, when)
 import Data.Aeson (Object, Value, encode, object, (.:), (.=))
 import Data.Aeson.KeyMap qualified as Fields
 import Data.Aeson.Types (parseEither)
 import Data.Bifunctor (first)
 import Data.ByteString.Char8 qualified as Char
 import Data.ByteString.Lazy qualified as Lazy
-import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import Data.IORef (atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.List (genericLength, genericTake)
 import Data.Map.Strict (Map)
 import Data.Map.Strict qualified as Map
@@ -30,7 +30,6 @@ import Invar.Async.Recorded qualified as Recorded
 import Invar.Async.Replay qualified as Replay
 import Invar.Cohort qualified as C
 import Invar.Infer.Observation qualified as Inference
-import Invar.Infer.Replay qualified as Logged
 import Invar.Infer.Trajectory (Trajectory)
 import Invar.Infer.Trajectory qualified as Trajectory
 import Invar.Journal qualified as Journal
@@ -80,7 +79,7 @@ data Scorer grade where
 
 data Published = Published Loop.Checkpoint Policy.Description
 
-data Origin = Origin Core.State [Command] (Map Natural Published) Natural Natural Natural (Map Natural (Map String L.Reading)) (Map Natural Logged.Logged)
+data Origin = Origin Core.State [Command] (Map Natural Published) Natural Natural Natural (Map Natural (Map Natural (Trajectory, Maybe L.Reading)))
 
 data Resumed = forall grade. (C.Grade grade) => Resumed FilePath (Learning grade) (RunOf grade) Plan.Plan [Entry.Generation] Origin
 
@@ -94,7 +93,7 @@ data Shared scope grade = Shared
     , core :: MVar Core.State
     , published :: MVar (Map Natural Published)
     , batches :: MVar (Map Natural (MVar (R.BatchOf scope grade)))
-    , retained :: Map Natural (Map Request Trajectory)
+    , kept :: Map Natural (Map Natural (Trajectory, Maybe L.Reading))
     , pending :: MVar (Map Natural [Request])
     , cohorts :: Chan (Natural, Natural)
     , updates :: Chan (Natural, Attempt)
@@ -135,7 +134,7 @@ launch learned selected@(Run chosen _ document) arguments = do
             createDirectory (Loop.root chosen </> "transcripts")
             Journal.with (Loop.root chosen </> "journal.jsonl") (Entry.encode (Entry.Declared started (Fields.fromList ["arguments" .= arguments, "workload" .= Workload.value document]))) $ \recorded -> do
                 let (state, commands) = Core.start planned
-                begin learned selected planned (Origin state commands (Map.singleton 0 initial) 0 0 0 Map.empty Map.empty) recorded
+                begin learned selected planned (Origin state commands (Map.singleton 0 initial) 0 0 0 Map.empty) recorded
 
 resume :: FilePath -> (Value -> Either String (Loop.Config, Natural)) -> (Value -> Either String Worker.Worker) -> IO (Either Error ())
 resume directory interpreter teachers = do
@@ -190,58 +189,23 @@ locate target chosen lag workload = case Workload.decodeOf (Lazy.toStrict (encod
         pure (if same then Right (Run chosen lag document) else Left (Declaration "The declared output directory is not the run's directory"))
 
 origin :: Loop.Config -> Plan.Plan -> RunOf grade -> Replay.Replayed grade -> [Command] -> Origin
-origin chosen planned selected replayed commands = Origin (Replay.state replayed) commands versions (Replay.epoch floors) (Replay.identity floors) (Replay.numbered floors) restored retained
+origin chosen planned selected replayed commands = Origin (Replay.state replayed) commands versions (Replay.epoch floors) (Replay.identity floors) (Replay.numbered floors) retained
   where
+    offsets = scanl (+) 0 (counts selected)
+    retained =
+        Map.fromListWith
+            Map.union
+            [ (update, Map.singleton (request - offsets !! fromIntegral update) (trajectory, Map.lookup (Trajectory.binding trajectory) (Replay.teacherReadings replayed)))
+            | (request, trajectory) <- Map.toList (Replay.kept replayed)
+            , Just (Update update) <- [Plan.owner planned (Request request)]
+            , Update update `notElem` Core.committed (Replay.state replayed)
+            ]
     floors = Replay.floors replayed
     versions = Map.mapWithKey (\version (policy, learner, described) -> Published (Loop.Checkpoint (located version) policy learner) described) (Replay.versions replayed)
     located version = if version == 0 then Loop.checkpoint chosen else Loop.root chosen </> ("generation" ++ show version)
-    restored =
-        Map.fromListWith
-            Map.union
-            [ (update, Map.singleton (Workload.name (tasks !! index)) reading)
-            | (bound, reading) <- Map.toList (Replay.teacherReadings replayed)
-            , Just (request, _) <- [Map.lookup bound (Replay.statuses replayed)]
-            , Map.member (Request request) (Core.results (Replay.state replayed))
-            , Just (Update update) <- [Plan.owner planned (Request request)]
-            , let position = fromIntegral update :: Int
-            , position < length (Workload.cycles document)
-            , let offset = offsets !! position
-            , request >= offset
-            , let index = fromIntegral (request - offset) :: Int
-                  tasks = Workload.tasks (Workload.cycles document !! position)
-            , index < length tasks
-            ]
-    offsets = scanl (+) 0 (counts selected)
-    retained = Map.filterWithKey (\request _ -> Map.member (Request request) (Core.results (Replay.state replayed))) (Replay.rollouts replayed)
-    document = case selected of
-        Run _ _ value -> value
-
-assemble :: (C.Grade grade) => [String -> Either String (Loop.CycleOf grade)] -> Map Natural Published -> Plan.Plan -> Natural -> Natural -> Map Request Trajectory -> Either String (R.BatchOf scope grade)
-assemble cycles versions planned lag update trajectories = do
-    Declared requests _ <- maybe (Left "An update has no declaration") Right (Plan.declared planned (Update update))
-    when (any (`Map.notMember` trajectories) requests) (Left "An update's retained results are incomplete")
-    let version = if update > lag then update - lag else 0
-    Published checkpoint description <- maybe (Left "A retained result names an unpublished version") Right (Map.lookup version versions)
-    cycle' <- case drop (fromIntegral update) cycles of
-        chosen : _ -> chosen (Loop.policy checkpoint)
-        [] -> Left "A retained update has no cycle"
-    tasks <- Loop.bindTasks description (Loop.tasks cycle')
-    let definition = C.Definition (Loop.policy checkpoint) tasks
-    case C.withCohort
-        definition
-        ( \cohort -> do
-            let organized (index, request) = do
-                    selectedTrajectory <- maybe (Left "A retained request has no trajectory") Right (Map.lookup request trajectories)
-                    observed <- first show (C.record (C.members cohort !! index) selectedTrajectory)
-                    pure (fromIntegral index, observed, selectedTrajectory)
-            recorded <- traverse organized (zip [0 :: Int ..] requests)
-            first show (R.finish definition cohort recorded)
-        ) of
-        Left problem -> Left (show problem)
-        Right result -> result
 
 proceed :: Resumed -> Journal.Journal -> IO (Either Error ())
-proceed (Resumed started learned selected planned observed restarted@(Origin state _ _ _ _ _ _ _)) recorded =
+proceed (Resumed started learned selected planned observed restarted@(Origin state _ _ _ _ _ _)) recorded =
     withCurrentDirectory started $ do
         Journal.append recorded (Entry.encode (Entry.Restarted observed))
         announce (object ["phase" .= ("resumed" :: String), "committed" .= [update | Update update <- Core.committed state]])
@@ -296,13 +260,8 @@ sharing chosen = (Loop.inferenceWorker chosen initial, Loop.updateWorker chosen 
     settings = Loop.settings chosen
     initial = Loop.Checkpoint (Loop.checkpoint chosen) (L.policy settings) (L.learner settings)
 
-restore :: Learning grade -> Map Natural (Map String L.Reading) -> IO ()
-restore Grouping _ = pure ()
-restore (Distilling _ _ readings) restored = modifyMVar_ readings (\_ -> pure restored)
-
 begin :: (C.Grade grade) => Learning grade -> RunOf grade -> Plan.Plan -> Origin -> Journal.Journal -> IO (Either Error ())
-begin learned selected@(Run chosen lag _) planned (Origin state commands versions next identities numbers restored retained) recorded = do
-    restore learned restored
+begin learned selected@(Run chosen lag _) planned (Origin state commands versions next identities numbers held) recorded = do
     let settings = Loop.settings chosen
         engine = Loop.backend chosen
         initial = Loop.Checkpoint (Loop.checkpoint chosen) (L.policy settings) (L.learner settings)
@@ -315,40 +274,13 @@ begin learned selected@(Run chosen lag _) planned (Origin state commands version
         running :: Internal.Driver scope -> Owner.Runner -> IO (Either Error ())
         running collector updater = teaching recording (Loop.teacherMode engine) learned $ \present -> do
             void (Internal.reserve collector identities)
-            let retainedByUpdate =
-                    Map.filterWithKey (\update _ -> Update update `notElem` Core.committed state) $
-                        Map.fromListWith
-                            Map.union
-                            [ (update, Map.singleton (Request request) (Logged.trajectory logged))
-                            | (request, logged) <- Map.toList retained
-                            , Just (Update update) <- [Plan.owner planned (Request request)]
-                            ]
-                pending0 =
-                    Map.filterWithKey (\update _ -> Update update `notElem` Core.committed state) $
-                        Map.fromListWith
-                            (++)
-                            [ (update, [Request request])
-                            | (request, _) <- Map.toList retained
-                            , Just (Update update) <- [Plan.owner planned (Request request)]
-                            ]
-                complete =
-                    Map.fromList
-                        [ (update, trajectories)
-                        | (update, trajectories) <- Map.toList retainedByUpdate
-                        , Just (Declared requests _) <- [Plan.declared planned (Update update)]
-                        , all (`Map.member` trajectories) requests
-                        ]
-            batches0 <- forM (Map.toList complete) $ \(update, trajectories) -> do
-                batch <- either (ioError . userError) pure (assemble (instantiated selected) versions planned lag update trajectories)
-                box <- newMVar batch
-                pure (update, box)
             shared <-
                 Shared chosen lag planned (instantiated selected) (scanl (+) 0 (counts selected)) recording
                     <$> newMVar state
                     <*> newMVar versions
-                    <*> newMVar (Map.fromList batches0)
-                    <*> pure retainedByUpdate
-                    <*> newMVar pending0
+                    <*> newMVar Map.empty
+                    <*> pure held
+                    <*> newMVar Map.empty
                     <*> newChan
                     <*> newChan
                     <*> pure ended
@@ -357,6 +289,7 @@ begin learned selected@(Run chosen lag _) planned (Origin state commands version
                     <*> pure updater
                     <*> pure learned
                     <*> pure present
+            writeList2Chan (cohorts shared) [(update, version) | update <- Map.keys held, missing shared update == 0, let Version version = Plan.version planned (Update update)]
             execute shared commands
     if Loop.inferenceMode engine == R.Shared
         then recovering ended $ either (Left . Learning) id <$> Joint.withRecordedShared (sharing chosen) (sharedTranscript recording) (\pool updater -> R.withDriver (\(Internal.Driver gate counter _ _) -> running (Internal.Driver gate counter (Just pool) Nothing) updater))
@@ -506,38 +439,18 @@ routed shared issued = case issued of
         case Plan.owner (plan shared) request of
             Nothing -> ioError (userError "Dispatched request has no owning update")
             Just (Update update) -> do
-                let expected = maybe [] Plan.members (Plan.declared (plan shared) (Update update))
                 complete <- modifyMVar (pending shared) $ \waiting -> do
                     let collected = Map.findWithDefault [] update waiting ++ [request]
-                    pure (if length collected == length expected then (Map.delete update waiting, True) else (Map.insert update collected waiting, False))
+                    pure (if length collected == missing shared update then (Map.delete update waiting, True) else (Map.insert update collected waiting, False))
                 when complete (writeChan (cohorts shared) (update, version))
     Send (Update update) attempt -> writeChan (updates shared) (update, attempt)
     _ -> pure ()
 
+missing :: Shared scope grade -> Natural -> Int
+missing shared update = maybe 0 (length . Plan.members) (Plan.declared (plan shared) (Update update)) - Map.size (Map.findWithDefault Map.empty update (kept shared))
+
 collect :: (C.Grade grade) => Shared scope grade -> (Natural, Natural) -> IO ()
 collect shared (update, version) = do
-    let kept = Map.findWithDefault Map.empty update (retained shared)
-    if Map.null kept then collectAll shared (update, version) else collectPartial shared (update, version) kept
-
-observerFor :: (C.Grade grade) => Shared scope grade -> Natural -> IORef (Map Int Natural) -> Natural -> [C.TaskOf grade] -> R.Observer
-observerFor shared update slots offset tasks = R.Observer dispatched checked
-  where
-    dispatched slot requests = do
-        number <- maybe (ioError (userError "Requests were dispatched to a slot without a process")) pure . Map.lookup slot =<< readMVar (processOf (recorder shared))
-        forM_ requests $ \(index, binding) -> do
-            atomicModifyIORef' slots (\held -> (Map.insert (fromIntegral index) slot held, ()))
-            Journal.append (journal (recorder shared)) (Entry.encode (Entry.Dispatched (offset + index) slot (epoch (recorder shared)) binding number))
-        forM_ requests $ \(index, _) -> void (transition shared (Started (Worker slot) (Epoch (epoch (recorder shared))) (Request (offset + index))))
-    checked index admitted = do
-        slot <- maybe (ioError (userError "Checked result was never dispatched")) pure . Map.lookup (fromIntegral index) =<< readIORef slots
-        let request = offset + index
-            digest = Trajectory.digest admitted
-        Journal.append (journal (recorder shared)) (Entry.encode (Entry.Stored request (Trajectory.binding admitted) digest))
-        result <- completed shared (update, C.name (tasks !! fromIntegral index)) request admitted digest
-        void (transition shared (Completed (Worker slot) (Epoch (epoch (recorder shared))) (Request request) result))
-
-collectAll :: (C.Grade grade) => Shared scope grade -> (Natural, Natural) -> IO ()
-collectAll shared (update, version) = do
     Published checkpoint description <- (Map.! version) <$> readMVar (published shared)
     started <- getMonotonicTime
     slots <- newIORef Map.empty
@@ -546,8 +459,10 @@ collectAll shared (update, version) = do
     let chosen = config shared
         offset = offsets shared !! fromIntegral update
         options = R.Options {R.worker = Loop.inferenceWorker chosen checkpoint, R.mode = Loop.inferenceMode (Loop.backend chosen), R.sessions = Loop.sessions (Loop.backend chosen), R.definition = C.Definition (Loop.policy checkpoint) tasks, R.order = Loop.order cycle', R.delivery = Loop.delivery cycle', R.reference = Loop.scoring chosen checkpoint}
-        observer = observerFor shared update slots offset tasks
-    generated <- R.runObserved (driver shared) observer options
+        observer = R.Observer (dispatched slots offset) (checked slots offset tasks)
+        retained = Map.findWithDefault Map.empty update (kept shared)
+    recall shared update [(C.name (tasks !! fromIntegral index), reading) | (index, (_, Just reading)) <- Map.toList retained]
+    generated <- R.runKept (driver shared) observer options (Map.map fst retained)
     case generated of
         Left problem -> fail' shared (Rollout problem)
         Right batch -> do
@@ -556,31 +471,20 @@ collectAll shared (update, version) = do
                 Just existing -> pure (held, existing)
                 Nothing -> newEmptyMVar >>= \fresh -> pure (Map.insert update fresh held, fresh)
             putMVar box batch
-
-collectPartial :: (C.Grade grade) => Shared scope grade -> (Natural, Natural) -> Map Request Trajectory -> IO ()
-collectPartial shared (update, version) kept = do
-    versions <- readMVar (published shared)
-    let Published checkpoint description = versions Map.! version
-    started <- getMonotonicTime
-    slots <- newIORef Map.empty
-    cycle' <- either (ioError . userError) pure ((cycles shared !! fromIntegral update) (Loop.policy checkpoint))
-    tasks <- either (ioError . userError) pure (Loop.bindTasks description (Loop.tasks cycle'))
-    let chosen = config shared
-        offset = offsets shared !! fromIntegral update
-        positions = [index | index <- Loop.order cycle', Map.notMember (Request (offset + index)) kept]
-        retained = [(request - offset, trajectory) | (Request request, trajectory) <- Map.toList kept, request >= offset]
-        observer = observerFor shared update slots offset tasks
-    when (null positions) (ioError (userError "A collection has no missing requests"))
-    let options = R.Options {R.worker = Loop.inferenceWorker chosen checkpoint, R.mode = Loop.inferenceMode (Loop.backend chosen), R.sessions = Loop.sessions (Loop.backend chosen), R.definition = C.Definition (Loop.policy checkpoint) tasks, R.order = Loop.order cycle', R.delivery = Loop.delivery cycle', R.reference = Loop.scoring chosen checkpoint}
-    generated <- R.runSelected (driver shared) observer options positions retained
-    case generated of
-        Left problem -> fail' shared (Rollout problem)
-        Right batch -> do
-            interval shared ("rollout", update) started
-            box <- modifyMVar (batches shared) $ \held -> case Map.lookup update held of
-                Just existing -> pure (held, existing)
-                Nothing -> newEmptyMVar >>= \fresh -> pure (Map.insert update fresh held, fresh)
-            putMVar box batch
+  where
+    dispatched slots offset slot requests = do
+        number <- maybe (ioError (userError "Requests were dispatched to a slot without a process")) pure . Map.lookup slot =<< readMVar (processOf (recorder shared))
+        forM_ requests $ \(index, binding) -> do
+            atomicModifyIORef' slots (\held -> (Map.insert index slot held, ()))
+            Journal.append (journal (recorder shared)) (Entry.encode (Entry.Dispatched (offset + index) slot (epoch (recorder shared)) binding number))
+        forM_ requests $ \(index, _) -> void (transition shared (Started (Worker slot) (Epoch (epoch (recorder shared))) (Request (offset + index))))
+    checked slots offset tasks index admitted = do
+        slot <- maybe (ioError (userError "Checked result was never dispatched")) pure . Map.lookup index =<< readIORef slots
+        let request = offset + index
+            digest = Trajectory.digest admitted
+        Journal.append (journal (recorder shared)) (Entry.encode (Entry.Stored request (Trajectory.binding admitted) digest))
+        result <- completed shared (update, C.name (tasks !! fromIntegral index)) request admitted digest
+        void (transition shared (Completed (Worker slot) (Epoch (epoch (recorder shared))) (Request request) result))
 
 completed :: Shared scope grade -> (Natural, String) -> Natural -> Trajectory -> String -> IO String
 completed shared (update, named) request admitted digest = case (learning shared, scorer shared) of
@@ -603,6 +507,11 @@ planning :: Shared scope grade -> L.Settings -> Natural -> R.BatchOf scope grade
 planning shared settings update batch = case learning shared of
     Grouping -> pure (L.prepare settings batch)
     Distilling _ _ readings -> (\held -> L.distilled settings (Map.findWithDefault Map.empty update held) batch) <$> readMVar readings
+
+recall :: Shared scope grade -> Natural -> [(String, L.Reading)] -> IO ()
+recall shared update named = case learning shared of
+    Grouping -> pure ()
+    Distilling _ _ readings -> modifyMVar_ readings (pure . Map.insertWith Map.union update (Map.fromList named))
 
 forget :: Shared scope grade -> Natural -> IO ()
 forget shared update = case learning shared of
