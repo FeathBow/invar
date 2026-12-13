@@ -1,10 +1,10 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 
-module Restarts (restarts) where
+module Restarts (restarts, branch, rollouts, entries, interrupted, snapshot) where
 
 import BatchCalls (quote, session)
-import Control.Monad (forM, forM_, unless)
+import Control.Monad (forM, forM_, unless, (>=>))
 import Data.Aeson (Value (..), encode, object, withObject, (.:), (.=))
 import Data.Aeson.Types (parseEither)
 import Data.Bifunctor (first)
@@ -12,6 +12,8 @@ import Data.ByteString qualified as Bytes
 import Data.ByteString.Char8 qualified as Char
 import Data.ByteString.Lazy qualified as Lazy
 import Data.List (isInfixOf)
+import Data.Map.Strict (Map)
+import Data.Map.Strict qualified as Map
 import Hedgehog
 import Invar.Artifact qualified as Artifact
 import Invar.Async.Entry qualified as Entry
@@ -44,6 +46,7 @@ restarts =
         [ ("a run at staleness one is admitted with both updates learning from version zero under the declared schedule", once stale)
         , ("a run resumed after a lost publication acknowledgement and again after a lost learner receipt is admitted with its failed attempt, each update committed once and each committed attempt using its own update's requests", once windows)
         , ("a dispatch before the commit that allows it, a commit before its record, an epoch taken back after a restart and a retry under another attempt number are refused", once mutated)
+        , ("a run resumed while an update's cohort is partly complete asks only for the members without an acknowledged result, keeps the others under their first bindings, learns from the same update plans and publishes the same generations", once partial)
         ]
   where
     once = withTests 1 . property
@@ -51,8 +54,8 @@ restarts =
 data Fixture = Fixture {base :: FilePath, chosen :: Runtime.Run}
 
 -- Two updates of the session workload. The workers answer by the request they receive, so a rollout or an update can run under each binding the run may assign it: at a positive staleness the learner of update 0 and the rollout of update 1 reserve their bindings concurrently, and a resumed run assigns new ones.
-prepared :: Natural -> ([Natural], [Natural]) -> ([Natural], [Natural]) -> PropertyT IO Fixture
-prepared lag (opening, later) (learning, following) = do
+prepared :: Natural -> ([Natural], [Natural]) -> ([Natural], [Natural]) -> [(Natural, [Natural])] -> PropertyT IO Fixture
+prepared lag (opening, later) (learning, following) resuming = do
     root <- workspace
     let settings = F.configured
         initial = L.policy settings
@@ -66,7 +69,7 @@ prepared lag (opening, later) (learning, following) = do
     successor <- evalEither (Policy.successor adapter described)
     let (version, behavior, behaving) = if lag == 0 then (1, adapter, successor) else (0, initial, described)
     continuing <- learners root config (1, length learning) (settings {L.policy = adapter, L.learner = learner, L.schedule = L.Schedule 1 lag version behavior}, behaving) following
-    inferring <- rollouts root settings ([(offset, initial) | offset <- opening] ++ [(offset, behavior) | offset <- later])
+    inferring <- rollouts root settings ([(offset, initial, Sessions.execution) | offset <- opening] ++ [(offset, initial, picked) | (offset, picked) <- resuming] ++ [(offset, behavior, Sessions.execution) | offset <- later])
     evalIO $ do
         writeFile (root </> "inference.sh") inferring
         writeFile (root </> "learner.sh") (unlines (["IFS= read -r input || exit 21", "if false; then :"] ++ updating ++ continuing ++ ["fi", "exit 26"]))
@@ -84,19 +87,20 @@ learners root config (update, numbered) (settings, described) bindings = do
     branches <- evalIO $ R.withConfiguredDriver R.Serial (R.worker options, R.sessions options) $ \driver -> do
         batch <- R.run driver options {R.definition = C.Definition behavior bound, R.reference = Loop.scoring config (Loop.Checkpoint "" behavior (L.learner settings))} >>= F.require
         planned <- F.require (L.prepare settings batch)
-        forM (zip [numbered ..] bindings) $ \(index, ordinal) -> branch index <$> F.prepare root (index, V.ordinal ordinal) planned
+        forM (zip [numbered ..] bindings) $ \(index, ordinal) -> branch root index <$> F.prepare root (index, V.ordinal ordinal) planned
     concat <$> evalEither branches
-  where
-    branch index exchange =
-        ["elif test \"$input\" = " ++ quote (Learner.input (F.call exchange)) ++ "; then", "output=\"${4#--output=}\"", "mkdir -p \"$output\" || exit 24", unwords (["cp"] ++ [quote (root </> ("update" ++ show (index :: Int)) </> name) | name <- ["adapter.safetensors", "learner.pt", "gradients.safetensors", "probabilities.json"]] ++ ["\"$output\"", "|| exit 25"])]
-            ++ drop 1 (lines (F.process (root </> "replies") exchange))
-            ++ ["exit 0"]
 
--- One branch per first binding of a rollout of one session.
-rollouts :: FilePath -> L.Settings -> [(Natural, String)] -> PropertyT IO String
+branch :: FilePath -> Int -> F.Exchange scope grade -> [String]
+branch root index exchange =
+    ["elif test \"$input\" = " ++ quote (Learner.input (F.call exchange)) ++ "; then", "output=\"${4#--output=}\"", "mkdir -p \"$output\" || exit 24", unwords (["cp"] ++ [quote (root </> ("update" ++ show index) </> name) | name <- ["adapter.safetensors", "learner.pt", "gradients.safetensors", "probabilities.json"]] ++ ["\"$output\"", "|| exit 25"])]
+        ++ drop 1 (lines (F.process (root </> "replies") exchange))
+        ++ ["exit 0"]
+
+-- One branch per first binding of a rollout of one session, which asks for the picked members in that order.
+rollouts :: FilePath -> L.Settings -> [(Natural, String, [Natural])] -> PropertyT IO String
 rollouts root settings variants = do
-    branches <- forM variants $ \(offset, policy) -> do
-        (calls, _) <- Sessions.setup 1 offset (policy, if policy == L.reference settings then Nothing else Just (L.reference settings))
+    branches <- forM variants $ \(offset, policy, picked) -> do
+        (calls, _) <- Sessions.setupAt [picked] offset (policy, if policy == L.reference settings then Nothing else Just (L.reference settings))
         case calls of
             (call, _) : _ -> pure (("elif test \"$request\" = " ++ quote (Char.unpack (Invocation.batchInput call)) ++ "; then") : drop 1 (lines (session root calls)) ++ ["exit 0"])
             [] -> failure
@@ -166,7 +170,7 @@ resumedTwice fixture = do
 
 stale :: PropertyT IO ()
 stale = do
-    fixture <- prepared 1 ([0], [5, 6]) ([5, 10], [11])
+    fixture <- prepared 1 ([0], [5, 6]) ([5, 10], [11]) []
     output <- ran fixture
     checked <- inspected fixture output >>= evalEither
     let history = History.describe checked
@@ -181,7 +185,7 @@ stale = do
 
 windows :: PropertyT IO ()
 windows = do
-    fixture <- prepared 0 ([0], [6, 7, 12]) ([5, 6], [11 .. 20])
+    fixture <- prepared 0 ([0], [6]) ([5], [11, 12]) []
     (_, retried) <- resumedTwice fixture
     checked <- inspected fixture retried >>= evalEither
     let history = History.describe checked
@@ -197,7 +201,7 @@ windows = do
 
 mutated :: PropertyT IO ()
 mutated = do
-    fixture <- prepared 0 ([0], [6, 7, 12]) ([5, 6], [11 .. 20])
+    fixture <- prepared 0 ([0], [6]) ([5], [11, 12]) []
     (output, retried) <- resumedTwice fixture
     _ <- inspected fixture output >>= evalEither
     _ <- inspected fixture retried >>= evalEither
@@ -242,3 +246,40 @@ mutated = do
     renumbered recorded = case recorded of
         Entry.Attempted 1 2 bound number -> Entry.Attempted 1 3 bound number
         _ -> recorded
+
+-- The run, then a copy cut just before update 0's third completion: members 4 and 0 completed, and member 3 stored its result without the completion that acknowledges it. The resumed rollout asks for members 3, 1 and 2 under bindings 8, 6 and 7, and update 0's learner, now under binding 10, answers only the plan the uninterrupted run sent under binding 5.
+partial :: PropertyT IO ()
+partial = do
+    fixture <- prepared 0 ([0], [6, 11]) ([5, 10], [11, 16]) [(5, [3, 1, 2])]
+    output <- ran fixture
+    let copy = base fixture </> "partial"
+    interrupted output copy (\case Entry.Happened (Entry.Completed _ _ 3 _) -> True; _ -> False) ["generation1", "generation2"]
+    resumed fixture copy
+    recorded <- entries copy
+    [(request, bound) | Entry.Dispatched request _ _ bound _ <- drop 1 (dropWhile (not . restarting) recorded)] === zip [3, 1, 2, 9, 5, 8, 6, 7] (map V.ordinal [8, 6, 7, 15, 11, 14, 12, 13])
+    uninterrupted <- inspected fixture output >>= evalEither
+    checked <- inspected fixture copy >>= evalEither
+    let consumed = parseEither (withObject "history" (\fields -> fields .: "attempts" >>= traverse (withObject "attempt" (\attempt -> (,) <$> attempt .: "update" <*> (attempt .: "consumed" >>= traverse (withObject "binding" (.: "call")))))))
+    consumed (History.describe uninterrupted) === Right [(0 :: Natural, [0 .. 4 :: Natural]), (1, [6 .. 10])]
+    consumed (History.describe checked) === Right [(0, [0, 6, 7, 8, 4]), (1, [11 .. 15])]
+    let published = traverse (parseEither (withObject "generation" (.: "publication") >=> withObject "publication" (\fields -> (,) <$> fields .: "policy" <*> fields .: "learner")) . Generation.describe) . History.generations
+    identities <- evalEither (published uninterrupted)
+    length identities === 2
+    evalEither (published checked) >>= (=== (identities :: [(String, String)]))
+    -- The probabilities name the learner call that produced them, which the resumed run makes under its own binding.
+    forM_ ["generation1", "generation2"] $ \generation -> do
+        original <- evalIO (Map.delete "probabilities.json" <$> snapshot (output </> generation))
+        evalIO (Map.delete "probabilities.json" <$> snapshot (copy </> generation)) >>= (=== original)
+    parseEither (withObject "history" (.: "restarts")) (History.recorded checked) === Right (1 :: Natural)
+  where
+    restarting Entry.Restarted {} = True
+    restarting _ = False
+
+-- Every file below a directory with its bytes, by its path from that directory.
+snapshot :: FilePath -> IO (Map FilePath Bytes.ByteString)
+snapshot directory = do
+    names <- listDirectory directory
+    fmap Map.unions . forM names $ \name -> do
+        let path = directory </> name
+        nested <- doesDirectoryExist path
+        if nested then Map.mapKeys (name </>) <$> snapshot path else Map.singleton name <$> Bytes.readFile path
