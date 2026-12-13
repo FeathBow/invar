@@ -9,6 +9,7 @@ from worker import core
 from worker.cohort import fields
 from worker.hf import backend
 from worker.hf import decoding
+from worker.hf import forward
 from worker import implementation
 from worker.hf.metrics import report
 
@@ -74,6 +75,7 @@ def load_model(path, *, role, identity, emit=report, adapted=True):
     model.gradient_checkpointing_disable()
     model.eval()
     emit("profile", {"model": identity[0], "revision": identity[1], "targets": targets,
+                       "forward_weights": forward.identity(model),
                        "generation": decoding.description(),
                        "numerical": backend.description(), "implementation": implementation.current(role),
                        "quantization": quantization.to_dict(),

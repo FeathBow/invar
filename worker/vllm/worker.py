@@ -61,24 +61,29 @@ def consumed(worker, *, receipt, adapter_id):
 
 
 def identified(worker, *, receipt, adapter_id):
+    from worker.vllm.forward import identity as forward_identity
     from worker.vllm.profile import inspection
 
     resident = consumed(worker, receipt=receipt, adapter_id=adapter_id)
+    native = manager(worker)
     policy = worker._invar_lora_bindings[adapter_id]
-    models, profile = inspection(worker.model_runner, manager(worker), policies={adapter_id: policy})
+    models, profile = inspection(worker.model_runner, native, policies={adapter_id: policy})
     model, = models
     worker._invar_observed = (frozenset({adapter_id}), models)
-    return {"resident": resident, "model": asdict(model), "source": dict(policy[0].source), "profile": profile}
+    return {"resident": resident, "model": asdict(model), "source": dict(policy[0].source),
+            "profile": {**profile, "forward_weights": forward_identity(native.model)}}
 
 
 def identified_unadapted(worker):
+    from worker.vllm.forward import identity as forward_identity
     from worker.vllm.profile import bare
 
     processed(worker)
-    models, profile = bare(worker.model_runner, unadapted(worker.model_runner))
+    routing = unadapted(worker.model_runner)
+    models, profile = bare(worker.model_runner, routing)
     model, = models
     worker._invar_observed = (frozenset(), models)
-    return {"model": asdict(model), "profile": profile}
+    return {"model": asdict(model), "profile": {**profile, "forward_weights": forward_identity(routing)}}
 
 
 def begin(worker, *, bindings, paths=None, probes=None):

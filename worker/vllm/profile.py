@@ -81,6 +81,8 @@ NUMERICAL = {
 NEUTRAL = {
     "vllm/profile.py": "identity computation",
     "vllm/identity.py": "identity computation",
+    "vllm/forward.py": "forward-weight identity computation",
+    "forward.py": "forward-weight identity computation",
     "vllm/context.py": "response history checks",
     "vllm/resources.py": "resource accounting",
     "vllm/entry.py": "process entry and argument parsing",
