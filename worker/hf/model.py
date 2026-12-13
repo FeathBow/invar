@@ -9,6 +9,7 @@ from worker import core
 from worker.cohort import fields
 from worker.hf import backend
 from worker.hf import decoding
+from worker.hf import forward
 from worker import implementation
 from worker.hf.metrics import report
 
@@ -45,6 +46,17 @@ def check_loading(loading, *, emit=report):
         raise RuntimeError("Checkpoint loading did not match the selected architecture")
 
 
+def adapt(model):
+    targets = [name for name, _ in model.named_modules()
+               if name.startswith("model.language_model.layers.")
+               and name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj"}]
+    if not targets:
+        raise RuntimeError("No language-model adapter targets resolved")
+    config = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, target_modules=targets,
+                        lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
+    return get_peft_model(model, config), targets
+
+
 def load_model(path, *, role, identity, emit=report, adapted=True):
     quantization = BitsAndBytesConfig(
         load_in_4bit=True, bnb_4bit_quant_type="nf4",
@@ -61,19 +73,13 @@ def load_model(path, *, role, identity, emit=report, adapted=True):
         parameter.requires_grad_(False)
     targets = []
     if adapted:
-        targets = [name for name, _ in model.named_modules()
-                   if name.startswith("model.language_model.layers.")
-                   and name.rsplit(".", 1)[-1] in {"gate_proj", "up_proj", "down_proj"}]
-        if not targets:
-            raise RuntimeError("No language-model adapter targets resolved")
-        config = LoraConfig(r=LORA_RANK, lora_alpha=LORA_ALPHA, target_modules=targets,
-                            lora_dropout=0.0, bias="none", task_type="CAUSAL_LM")
-        model = get_peft_model(model, config)
+        model, targets = adapt(model)
     if any(p.requires_grad and p.dtype != torch.float32 for p in model.parameters()):
         raise RuntimeError("Adapter parameters do not match the FP32 training profile")
     model.gradient_checkpointing_disable()
     model.eval()
     emit("profile", {"model": identity[0], "revision": identity[1], "targets": targets,
+                       "forward_weights": forward.identity(model),
                        "generation": decoding.description(),
                        "numerical": backend.description(), "implementation": implementation.current(role),
                        "quantization": quantization.to_dict(),
