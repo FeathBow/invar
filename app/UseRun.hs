@@ -6,7 +6,7 @@ import Check qualified
 import Control.Exception (SomeException, displayException, try)
 import Control.Monad (unless)
 import Crypto.Hash.SHA256 qualified as SHA256
-import Data.Aeson (Value (..), encode, object, toJSON, (.=))
+import Data.Aeson (Value (..), encode, object, (.=))
 import Data.Bifunctor (first)
 import Data.ByteString qualified as Bytes
 import Data.ByteString.Lazy qualified as Lazy
@@ -32,6 +32,7 @@ import Invar.Use qualified as U
 import Invar.Use.Collection qualified as Collection
 import Invar.Use.Execution qualified as E
 import Invar.Use.Prepare qualified as Prepare
+import Invar.Use.Runs qualified as Runs
 import Invar.Worker qualified as Worker
 import Numeric.Natural (Natural)
 import Options qualified as O
@@ -76,13 +77,13 @@ execution supplied = do
     createDirectory output
     createDirectory (output </> "logs")
     Bytes.writeFile (output </> "contract.json") contractBytes
-    Lazy.writeFile (output </> "plan.json") (encode (object ["format" .= ("invar-use-run-plan-v1" :: String), "execution_sha256" .= digest executionBytes, "collection" .= describeCollection contract plan planned, "groups" .= map describe planned]))
+    Lazy.writeFile (output </> "plan.json") (encode (object ["format" .= ("invar-use-run-plan-v2" :: String), "contract_sha256" .= digest contractBytes, "execution_sha256" .= digest executionBytes, "collection" .= describeCollection contract plan planned, "groups" .= map describe planned]))
     executable <- getExecutablePath
     started <- getMonotonicTime
     (records, reports) <- execute executable output plan planned
     collected <- collect output contract plan reports records >>= either (\problem -> refuse format [problem {message = message problem ++ "; every record so far is kept in " ++ (output </> "records.json")}]) pure
     finished <- getMonotonicTime
-    Lazy.writeFile (output </> "runs.json") (encode (rows contract plan planned collected))
+    Lazy.writeFile (output </> "runs.json") (encode (Runs.encode contractBytes (rows contract plan planned collected)))
     cost <- costOf (realToFrac (finished - started)) output planned collected
     Lazy.writeFile (output </> "cost.json") (encode cost)
     succeed
@@ -441,9 +442,9 @@ describe group =
         , "log" .= logPath group
         ]
 
-rows :: U.UseContract -> Execution.Execution -> [Group] -> [Collection.Collected] -> [Value]
+rows :: U.UseContract -> Execution.Execution -> [Group] -> [Collection.Collected] -> [Runs.Entry]
 rows contract plan planned collected =
-    [ encodeRow (U.inputKey input) (paired input) [executed ("repeats[" ++ show index ++ "]") input | index <- [0 .. length (Execution.repeats plan) - 1]]
+    [ Runs.Entry (U.inputKey input) (paired input) [executed ("repeats[" ++ show index ++ "]") input | index <- [0 .. length (Execution.repeats plan) - 1]]
     | input <- toList (U.declaredInputs (U.declaredDomain contract))
     ]
   where
@@ -452,7 +453,6 @@ rows contract plan planned collected =
     record (group, call) input = request (policy group) input call ++ [("log", logPath group), ("calls", callsPath group), ("exit-code", "0")]
     paired input = flags ([("reference-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "reference" input) input] ++ [("candidate-" ++ name, entry) | (name, entry) <- record (lookupRun "paired" "candidate" input) input] ++ Collection.arguments collected (U.inputKey input))
     executed scheduled input = flags (record (lookupRun scheduled "candidate" input) input)
-    encodeRow key pairedFlags repeats = toJSON (U.cohort key, U.task key, pairedFlags, repeats)
 
 digest :: Bytes.ByteString -> String
 digest = Artifact.hex . SHA256.hash
