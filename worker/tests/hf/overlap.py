@@ -5,6 +5,7 @@ try:
 except ImportError as missing:
     raise unittest.SkipTest(f"{missing.name} is not installed") from missing
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,11 @@ FINAL_BINDING = 1000
 
 def flags(values):
     return [str(item) for key, value in values.items() for item in ("--" + key, value)]
+
+
+def bound(path, contract, rows):
+    digest = hashlib.sha256(contract.read_bytes()).hexdigest()
+    path.write_text(json.dumps([row + [[], digest] for row in rows]))
 
 
 def workload(cycles):
@@ -262,7 +268,6 @@ class OverlapTests(unittest.TestCase):
                 arguments += [f"--{side}-digest", adapter, f"--{side}-tokenizer-digest", described["tokenizer"],
                               f"--{side}-base-digest", described["base"], f"--{side}-assembly-digest", described["assembly"]]
             rows.append([0, name, arguments])
-        runs.write_text(json.dumps(rows))
         reliance = ["ExecutionAuthenticity", "SelectedBehavior", "OwnCacheExecution", "PathAuthenticity", "PathBehavior",
                     "RequirementsJustified", "ContractFrozen", "AcceptanceIsolation", "SelectionControl"]
         policy = {"format": "invar-policy-v1", "model": described["model"], "revision": described["revision"],
@@ -289,6 +294,7 @@ class OverlapTests(unittest.TestCase):
         history = {"history-run": output, "history-codec": Path(__file__).resolve().parents[3] / "entries" / "codec.py",
                    "history-python": sys.executable,
                    **{"history-" + key: value for key, value in independent(self.root, final, "pathcontract").items()}}
+        bound(runs, contract, rows)
         decision = core.invoke(["use", "admit", "--contract", contract, "--runs", runs, *flags(history)], executable=CORE)
         self.assertEqual(decision["decision"]["status"], "admitted_under_declared_reliance", decision["decision"].get("reasons"))
         self.assertFalse(any("ImplementationMismatch" in reason for reason in decision["decision"].get("reasons", [])))
@@ -331,7 +337,6 @@ class OverlapTests(unittest.TestCase):
                     arguments += [f"--{side}-digest", adapter, f"--{side}-tokenizer-digest", described["tokenizer"],
                                   f"--{side}-base-digest", described["base"], f"--{side}-assembly-digest", described["assembly"]]
                 rows.append([cohort, name, arguments])
-        runs.write_text(json.dumps(rows))
         reliance = ["ExecutionAuthenticity", "SelectedBehavior", "OwnCacheExecution", "PathAuthenticity", "PathBehavior",
                     "RequirementsJustified", "ContractFrozen", "AcceptanceIsolation", "SelectionControl"]
         policy = {"format": "invar-policy-v1", "model": described["model"], "revision": described["revision"],
@@ -359,6 +364,7 @@ class OverlapTests(unittest.TestCase):
         history = {"history-run": output, "history-codec": Path(__file__).resolve().parents[3] / "entries" / "codec.py",
                    "history-python": sys.executable,
                    **{"history-" + key: value for key, value in independent(self.root, final, "stalepath").items()}}
+        bound(runs, contract, rows)
         decision = core.invoke(["use", "admit", "--contract", contract, "--runs", runs, *flags(history)], executable=CORE)
         self.assertEqual(decision["decision"]["status"], "admitted_under_declared_reliance", decision["decision"].get("reasons"))
         self.assertEqual({item["cohort"] for item in decision["observation"]["training_paths"]}, {0, 1})

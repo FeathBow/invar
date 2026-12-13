@@ -24,7 +24,8 @@ numericalProbes :: Group
 numericalProbes =
     Group
         "Full-vocabulary numerical evidence"
-        [ ("KL budgets use an outward interval and retain boundary uncertainty", once boundaries)
+        [ ("both KL directions enclose the exact divergence of dyadic distributions, with and without a normalization term", once enclosure)
+        , ("KL budgets use an outward interval and retain boundary uncertainty", once boundaries)
         , ("source path and probability direction remain distinct", once directions)
         , ("zero support outside the selected token can produce infinite KL", once support)
         , ("both target probes and identical inventories are required", once correspondence)
@@ -66,11 +67,13 @@ refuted :: N.Observed -> E.Verdict -> PropertyT IO ()
 refuted expected (E.Refute result) = E.witness result === E.NumericalWitness expected
 refuted _ other = annotateShow other >> failure
 
-interval :: N.Observed -> PropertyT IO (Rational, Rational)
-interval observed = do
+interval :: N.Direction -> N.Observed -> PropertyT IO (Rational, Rational)
+interval direction observed = do
     selectedPath <- firstValue (field "full_vocabulary" (N.describe observed))
     selectedStep <- firstValue (field "steps" selectedPath)
-    let bounds = field "kl_reference_candidate" selectedStep
+    let bounds = case direction of
+            N.ReferenceToCandidate -> field "kl_reference_candidate" selectedStep
+            N.CandidateToReference -> field "kl_candidate_reference" selectedStep
     (,) <$> rational (field "lower" bounds) <*> rational (field "upper" bounds)
   where
     firstValue (Array values) | selected : _ <- toList values = pure selected
@@ -80,12 +83,38 @@ interval observed = do
         denominator <- evalEither (parseEither parseJSON (field "denominator" value))
         pure (numerator % denominator)
 
+enclosure :: PropertyT IO ()
+enclosure = do
+    (left, right, original, _) <- fixture
+    before <- measured original [(0, [0.5, 0.25, 0.125, 0.125])]
+    -- Floors of 10^36 * ln(n), n = 2, 3. Sum x^k/k through k = 256
+    -- with x = 1 - 1/n. The tail is at most x^257 / (257 * (1 - x)).
+    let scale = 10 ^ (36 :: Int)
+        logTwo = 693147180559945309417232121458176568 % scale
+        logThree = 1098612288668109691395245236922525704 % scale
+        -- Each linear combination below has total absolute coefficient < 3.
+        checkBounds observed direction expected = do
+            (lower, upper) <- interval direction observed
+            let errorBound = 3 % scale
+            assert (lower <= expected - errorBound && expected + errorBound <= upper)
+            -- The four widths measure 65 to 163 units of 2^-96, the enclosure of ln 2 alone 65.
+            assert (upper - lower <= 256 % (2 ^ (96 :: Int)))
+        compareBoth masses forward backward = do
+            after <- measured original [(0, masses)]
+            let probes = [N.Probe N.Reference N.Reference before, N.Probe N.Reference N.Candidate after]
+            observed <- evalEither (N.observe (N.ProbedRun left right [] probes))
+            checkBounds observed N.ReferenceToCandidate forward
+            checkBounds observed N.CandidateToReference backward
+    compareBoth [0.25, 0.125, 0.5, 0.125] (logTwo / 2) (5 * logTwo / 8)
+    -- Total mass 3/4 exercises the nonzero normalization term.
+    compareBoth [0.25, 0.25, 0.125, 0.125] (logThree - 3 * logTwo / 2) (5 * logTwo / 3 - logThree)
+
 boundaries :: PropertyT IO ()
 boundaries = do
     (left, right, original, _) <- fixture
     probes <- pair original [0.125, 0.125, 0.25, 0.5]
     observed <- evalEither (N.observe (N.ProbedRun left right [] probes))
-    (lower, upper) <- interval observed
+    (lower, upper) <- interval N.ReferenceToCandidate observed
     assert (0 < lower && lower < upper)
     _ <- accepted (judge (N.Reference, N.ReferenceToCandidate) upper observed)
     refuted observed (judge (N.Reference, N.ReferenceToCandidate) (lower / 2) observed)
@@ -93,7 +122,7 @@ boundaries = do
     judge (N.Reference, N.ReferenceToCandidate) (-1) observed === E.Unknown (E.NumericalProblem (N.InvalidBudget (-1)))
     proportional <- pair original (replicate 4 0.125)
     equal <- evalEither (N.observe (N.ProbedRun left right [] proportional))
-    interval equal >>= (=== (0, 0))
+    interval N.ReferenceToCandidate equal >>= (=== (0, 0))
     _ <- accepted (judge (N.Reference, N.ReferenceToCandidate) 0 equal)
     pure ()
 
@@ -157,7 +186,7 @@ allSteps = do
     before <- measured original [(0, replicate 4 0.25), (1, replicate 4 0.25)]
     after <- measured original [(0, [0.125, 0.125, 0.25, 0.5]), (1, [0.03125, 0.03125, 0.03125, 0.90625])]
     observed <- evalEither (N.observe (N.ProbedRun left right [] [N.Probe N.Reference N.Reference before, N.Probe N.Reference N.Candidate after]))
-    (lower, upper) <- interval observed
+    (lower, upper) <- interval N.ReferenceToCandidate observed
     refuted observed (judge (N.Reference, N.ReferenceToCandidate) ((lower + upper) / 2) observed)
     _ <- accepted (judge (N.Reference, N.ReferenceToCandidate) 10 observed)
     pure ()
