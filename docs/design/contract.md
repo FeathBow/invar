@@ -73,7 +73,13 @@ invar use inspect --contract contract.json --runs runs.json
 invar use admit --contract contract.json --runs runs.json
 ```
 
-`runs.json` has one entry per input: `[cohort, key, pair, repeats]`, where the pair holds `invar compare numerical` arguments and each repeat describes one further candidate execution. A run recorded in a batch log names the batch's calls file with `--calls`, and admission replays the whole batch under that declaration before it takes the run's member by binding. Runs that name the same log must name the same calls file and exit status.
+`use run` hashes the exact contract bytes it reads, copies those bytes into the run directory and writes the lowercase SHA-256 to `contract_sha256` in `plan.json` (`invar-use-run-plan-v2`) and to the last field of every entry in `runs.json`.
+
+The runs file has one entry per input: `[cohort, key, pair, repeats, contract_sha256]`. Use `[]` for no repeats. The pair holds `invar compare numerical` arguments and each repeat describes one further candidate execution. A run recorded in a batch log names the batch's calls file with `--calls`, and admission replays the whole batch under that declaration before it takes the run's member by binding. Runs that name the same log must name the same calls file and exit status.
+
+Before reading any referenced logs, `use inspect` and `use admit` check every entry against the supplied contract bytes. The same check applies to `use plan --probe` against its probe contract. A missing or mismatched digest identifies the offending row (zero-based), cohort and input key. A byte-identical re-preparation works, while even a whitespace change requires new records. Older three- and four-field entries lack this binding and are refused. Use the original tool version to reproduce a historical decision.
+
+The check establishes that the runs file was written for these contract bytes. It cannot authenticate the records, and a contract rewritten together with every recorded digest passes it. `ContractFrozen` still requires an external basis for fixing the contract before candidate selection and before seeing acceptance data.
 
 The certificate records each confidence bound it used as part of its method, so `invar use admit` reports the reference and increase bounds from the decision itself. Beside them it puts other common tests on the same paired losses, at the contract's regression alpha and ceiling, without changing the decision: `Invar.Use.Statistics` gives the population bound the contract did not use, a paired Wald interval with the equivalence and noninferiority verdicts it implies against the ceiling, and, when every loss is zero or one, the exact one sided McNemar tail for the units that got worse. The Wald interval uses an upper enclosure of the normal quantile computed from an alternating series with a bounded remainder and an upper rational bound on pi.
 

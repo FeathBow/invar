@@ -79,7 +79,7 @@ readProbe contractPath runsPath = do
     present <- doesFileExist runsPath
     if present then pure () else refuse format [Problem "artifact-missing" "argv:--probe" (runsPath ++ " does not exist")]
     absolute <- makeAbsolute runsPath
-    observed <- try (withCurrentDirectory (takeDirectory absolute) (UseRuns.observe absolute contract)) :: IO (Either ExitCode (Either String U.Observed))
+    observed <- try (withCurrentDirectory (takeDirectory absolute) (UseRuns.observe absolute contract bytes)) :: IO (Either ExitCode (Either String U.Observed))
     case observed of
         Right (Right value) -> pure (summarize (Artifact.hex (SHA256.hash bytes)) value)
         Right (Left problem) -> refuse format [Problem "artifact-invalid" ("artifact:" ++ runsPath) problem]

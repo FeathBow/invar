@@ -28,13 +28,13 @@ run ["--help"] = putStrLn usage
 run [_, "--help"] = putStrLn usage
 run ("inspect" : supplied) = do
     fields <- either die pure (O.parse options supplied)
-    contract <- readContract fields
-    observed <- observe fields contract
+    (contract, bytes) <- readContract fields
+    observed <- observe fields contract bytes
     Lazy.putStrLn (encode (U.describe observed))
 run ("admit" : supplied) = do
     fields <- either die pure (O.parse options supplied)
-    contract <- readContract fields
-    observed <- observe fields contract
+    (contract, bytes) <- readContract fields
+    observed <- observe fields contract bytes
     let found = U.establish (U.Required (U.scope observed) (U.criterion contract)) observed
         decision = U.admit contract found
     Lazy.putStrLn
@@ -51,12 +51,16 @@ run ("admit" : supplied) = do
         )
 run _ = die usage
 
-readContract :: O.Fields -> IO U.UseContract
-readContract fields = readInput fields "contract" >>= either die pure . U.decodeContract
+readContract :: O.Fields -> IO (U.UseContract, Bytes.ByteString)
+readContract fields = do
+    bytes <- readInput fields "contract"
+    contract <- either die pure (U.decodeContract bytes)
+    pure (contract, bytes)
 
-observe :: O.Fields -> U.UseContract -> IO U.Observed
-observe fields contract = do
-    observed <- either die pure (O.required fields "runs") >>= (`UseRuns.observe` contract) >>= either die pure
+observe :: O.Fields -> U.UseContract -> Bytes.ByteString -> IO U.Observed
+observe fields contract bytes = do
+    path <- either die pure (O.required fields "runs")
+    observed <- UseRuns.observe path contract bytes >>= either die pure
     let requested = any (`Map.member` fields) ["history-run", "history-log"]
     attachments <-
         if not requested
@@ -99,7 +103,7 @@ statistics contract observed = do
     decimal value = fromRational value :: Double
 
 options :: [OptDescr (String, String)]
-options = O.descriptions [("contract", "Explicit domain, optional measurement and requirements in invar-use-contract JSON"), ("runs", "JSON array of [cohort index, input key, paired-observation argument array, optional array of repeated candidate argument arrays]")] ++ O.prefixed "history-" (HistoryInput.inputOptions ++ NativeCodec.options)
+options = O.descriptions [("contract", "Explicit domain, optional measurement and requirements in invar-use-contract JSON"), ("runs", "JSON array of [cohort index, input key, paired-observation argument array, array of repeated candidate argument arrays, contract_sha256]")] ++ O.prefixed "history-" (HistoryInput.inputOptions ++ NativeCodec.options)
 
 usage :: String
 usage = usageInfo "Usage: invar use prepare --declaration FILE --execution FILE --output FILE\n       invar use plan --contract FILE --units N [assumptions]\n       invar use run --contract FILE --execution FILE --output DIRECTORY\n       invar use inspect --contract FILE --runs FILE\n       invar use admit --contract FILE --runs FILE\nprepare, plan and run print one JSON envelope; read its status and problems. Each has its own --help.\ninspect and admit read retained observations and execute no model. Run arguments use compare numerical's input options, without --relation or --budget. Repeated candidate argument arrays use the unprefixed request, binding, log and exit-code options. A training-inference path requirement also reads an admitted training history through the history- options, including --history-run. Paths resolve from the current directory.\nExit zero means the judgment was computed; inspect decision.status for conditional admission, violation or unknown. Declared external reliance is retained, not authenticated." options

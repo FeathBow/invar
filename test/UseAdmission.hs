@@ -23,6 +23,7 @@ import Invar.Paths qualified as P
 import Invar.Policy qualified as Policy
 import Invar.Spec.Evidence qualified as E
 import Invar.Use qualified as U
+import Invar.Use.Runs qualified as Runs
 import Numeric.Natural (Natural)
 import UseFixture qualified as F
 
@@ -31,6 +32,7 @@ useAdmission =
     Group
         "Explicit use admission"
         [ ("joint finite evidence retains its declared external reliance", once finite)
+        , ("retained runs reject changed contract bytes before admission", once contractBinding)
         , ("a small difference cannot admit an inadequate reference", once inadequate)
         , ("missing numerical evidence stays unknown despite task success", once missingNumerical)
         , ("task success cannot override a numerical counterexample", once numericalViolation)
@@ -318,6 +320,26 @@ divergentRepeat = do
                 assert (N.scopeId (N.scope measured) `notElem` map (N.scopeId . N.scope . snd) (NonEmpty.toList (U.numerical observed)))
             unexpected -> annotateShow unexpected >> failure
         unexpected -> annotateShow unexpected >> failure
+
+contractBinding :: PropertyT IO ()
+contractBinding = do
+    supplied <- F.repeated 1 F.trials
+    original <- contractFor supplied
+    let contract = withInvariance N.SameBehaviorBits 2 original
+        bytes = Lazy.toStrict . encode
+        prepared = bytes . U.describeContract
+        entries = [Runs.Entry (U.Key 0 "a1") [] [[]]]
+        recorded = bytes (Runs.encode (prepared contract) entries)
+        withBudget limit = contract {U.criterion = (U.criterion contract) {U.numericalRequirements = [U.NumericalRequirement (N.FullVocabularyKLWithin N.Reference N.ReferenceToCandidate limit) [0] "Fixed probe"]}}
+    decoded <- evalEither (U.decodeContract (prepared contract))
+    prepared decoded === prepared contract
+    Runs.decode (prepared decoded) recorded === Right entries
+    observed <- evalEither (U.observe supplied)
+    _ <- accepted (U.admit decoded (established decoded observed))
+    assert (isLeft (Runs.decode (prepared original) recorded))
+    assert (isLeft (Runs.decode (prepared contract <> "\n") recorded))
+    let strict = bytes (Runs.encode (prepared (withBudget (1 % 100))) entries)
+    assert (isLeft (Runs.decode (prepared (withBudget (1 % 10))) strict))
 
 invarianceContract :: PropertyT IO ()
 invarianceContract = do

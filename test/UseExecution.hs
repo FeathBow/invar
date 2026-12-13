@@ -3,7 +3,9 @@
 module UseExecution (useExecution) where
 
 import Control.Monad (forM_)
-import Data.List (sort)
+import Data.Aeson (Value, encode, toJSON)
+import Data.ByteString.Lazy qualified as Lazy
+import Data.List (isInfixOf, sort)
 import Data.Map.Strict qualified as Map
 import Data.Ratio ((%))
 import Hedgehog
@@ -13,6 +15,7 @@ import Invar.Numerical qualified as N
 import Invar.Paths qualified as P
 import Invar.Use qualified as U
 import Invar.Use.Execution qualified as E
+import Invar.Use.Runs qualified as Runs
 import UseAdmission (contractFor)
 import UseFixture qualified as F
 
@@ -21,12 +24,34 @@ useExecution =
     Group
         "Declared execution arrangements"
         [ ("every arrangement runs each input exactly once in bounded groups", withTests 200 (property partition))
+        , ("run entries bind every input to the SHA-256 of the exact contract bytes", once binding)
         , ("a repeat must change the request order or the batch partition", withTests 1 (property schedules))
         , ("a scored or probed requirement needs its collection entry and scorers", once collectionCoverage)
         , ("probe collections reject conflicting or Hugging Face probe plans", once probeRules)
         ]
   where
     once = withTests 1 . property
+
+binding :: PropertyT IO ()
+binding = do
+    let first = Runs.Entry (U.Key 0 "a") ["paired"] []
+        second = Runs.Entry (U.Key 1 "b") ["paired"] [["repeat"]]
+        recorded = Runs.encode "abc" [first, second]
+        sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" :: String
+        initial = toJSON (0 :: Int, "a" :: String, ["paired" :: String], [] :: [[String]], sha)
+        fields = [toJSON (1 :: Int), toJSON ("b" :: String), toJSON ["paired" :: String]]
+        checkRow :: [Value] -> String -> PropertyT IO ()
+        checkRow suffix reason = case Runs.decode "abc" (Lazy.toStrict (encode [initial, toJSON (fields ++ suffix)])) of
+            Right _ -> failure
+            Left message -> forM_ ["runs[1]", "task = \"b\"", reason] $ \part -> assert (part `isInfixOf` message)
+    recorded === toJSON [initial, toJSON (fields ++ [toJSON [["repeat" :: String]], toJSON sha])]
+    Runs.decode "abc" (Lazy.toStrict (encode recorded)) === Right [first, second]
+    let empty = toJSON ([] :: [[String]])
+    let other = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" :: String
+    checkRow [empty, toJSON other] "contract_sha256 does not match"
+    checkRow [] "missing contract_sha256"
+    checkRow [empty] "missing contract_sha256"
+    checkRow [empty, empty] "invalid contract_sha256"
 
 partition :: PropertyT IO ()
 partition = do
