@@ -38,7 +38,9 @@ HIDDEN_SIZE = 16
 INTERMEDIATE_SIZE = 32
 TEST_THREADS = 2
 TOKEN_LIMIT = 4
-IDENTITY = ("local-test/Llama-tiny", "1" * 40)
+from worker.hf.model import Declaration
+
+IDENTITY = Declaration("local-test/Llama-tiny", "1" * 40)
 
 
 def model(*, seed=MODEL_SEED, adapted=True):

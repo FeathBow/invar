@@ -1,6 +1,8 @@
+diff --git a/vllm_bnb_plugin/bitsandbytes_loader.py b/vllm_bnb_plugin/bitsandbytes_loader.py
+index ff32216..1210779 100644
 --- a/vllm_bnb_plugin/bitsandbytes_loader.py
 +++ b/vllm_bnb_plugin/bitsandbytes_loader.py
-@@ -6,7 +6,7 @@
+@@ -6,7 +6,7 @@ import itertools
  import math
  import os
  from collections.abc import Callable, Generator
@@ -9,7 +11,28 @@
  from typing import Any, ClassVar
  
  import numpy as np
-@@ -622,7 +622,7 @@
+@@ -328,9 +328,19 @@ class BitsAndBytesModelLoader(BaseModelLoader):
+                 if param_name + "." in k:
+                     quant_state[k] = value
+ 
+-            return QuantState.from_dict(
++            state = QuantState.from_dict(
+                 quant_state, device=current_platform.device_type
+             )
++            # QuantState.from_dict builds this scalar with the process default
++            # dtype; under a bfloat16 model load it would round the nested
++            # offset and shift every dequantized value of the shard.
++            if "nested_offset" in quant_state:
++                state.offset = torch.tensor(
++                    float(quant_state["nested_offset"]),
++                    dtype=torch.float32,
++                    device=current_platform.device_type,
++                )
++            return state
+ 
+         # Second iterate over all prequant and normal weights
+         # pre quantized weights would have a quant_state
+@@ -622,7 +632,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
          # For some models like Molmo, we need to use hf_to_vllm_mapper
          # to ensure correct loading of weights.
          if hf_to_vllm_mapper := getattr(model, "hf_to_vllm_mapper", None):

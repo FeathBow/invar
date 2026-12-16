@@ -67,7 +67,8 @@ class LoadingTests(unittest.TestCase):
         torch.backends.cudnn.allow_tf32 = False
         loaded, _, built, downloaded = self.load(runtime, identities(bare), declared=TEACHER)
         self.assertEqual(built, [(False, TEACHER)])
-        self.assertEqual((downloaded.call_args.args[0], downloaded.call_args.kwargs["revision"]), TEACHER)
+        self.assertEqual((downloaded.call_args.args[0], downloaded.call_args.kwargs["revision"]),
+                         (TEACHER.model, TEACHER.revision))
         self.assertEqual(loaded.identity, TEACHER)
 
     def test_a_resident_bare_model_activates_its_empty_adapter_again(self):

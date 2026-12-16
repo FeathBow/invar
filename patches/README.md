@@ -19,7 +19,7 @@ When `VLLM_BATCH_INVARIANT` is set, FP32 shrink runs in a separate kernel, `_lor
 
 ## NF4 plugin
 
-`bnb.patch` replaces the loader's call to `get_rename_mapper()`, which vLLM 0.28.0 lacks, with a `dataclasses.replace` copy that keeps the renaming rules and clears the stacked map.
+`bnb.patch` replaces the loader's call to `get_rename_mapper()`, which vLLM 0.28.0 lacks, with a `dataclasses.replace` copy that keeps the renaming rules and clears the stacked map. It also restores the nested quantization offset to FP32 after `QuantState.from_dict`: that scalar otherwise takes the process default dtype, so a bfloat16 model load rounds it and shifts every dequantized value of the shard.
 
 `bnbinvariant.patch` is the NF4 dispatch change of the admitted candidate. The stock plugin calls `matmul_4bit`, which can pick a different kernel when the row count changes. The patch dequantizes each shard with `dequantize_4bit` and multiplies with `torch.nn.functional.linear`, one path for every row count.
 

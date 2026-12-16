@@ -83,6 +83,7 @@ NEUTRAL = {
     "vllm/identity.py": "identity computation",
     "vllm/forward.py": "forward-weight identity computation",
     "forward.py": "forward-weight identity computation",
+    "hf/prequantized.py": "pre-quantized checkpoint manifest validation",
     "vllm/context.py": "response history checks",
     "vllm/resources.py": "resource accounting",
     "vllm/entry.py": "process entry and argument parsing",

@@ -19,7 +19,7 @@ from safetensors.torch import save_file
 from worker import float32
 from worker.hf import assembly, frozen, operation, tensors
 from worker.hf.inference import Runtime, installed
-from worker.hf.model import FORMAT, adapter_state
+from worker.hf.model import Declaration, FORMAT, adapter_state
 from worker.hf.policy import read_adapter
 from worker.hf.score import scored
 from worker.implementation import INFERENCE
@@ -32,7 +32,7 @@ CORE = os.environ.get("INVAR_CORE", "invar")
 SOURCE_ENTRY = Path(__file__).with_name("fixture.py").resolve()
 SCORE_ENTRY = Path(__file__).with_name("scorefixture.py").resolve()
 CHILD_SECONDS = 180
-TEACHER = ("local-test/Llama-teacher", "2" * 40)
+TEACHER = Declaration("local-test/Llama-teacher", "2" * 40)
 TEACHER_SEED = 43
 MODELS = {IDENTITY: model, TEACHER: partial(model, seed=TEACHER_SEED, adapted=False)}
 
@@ -113,7 +113,8 @@ class TeacherScoringTests(unittest.TestCase):
         rendered = prompt(teacher_tokenizer(), self.source["prompt"])[0].tolist()
         self.assertNotEqual(rendered, self.result["tokens"][:self.result["prompt_length"]])
         observed = self.score("teacher", 20)
-        self.assertEqual((observed["target"]["model"], observed["target"]["revision"]), TEACHER)
+        self.assertEqual((observed["target"]["model"], observed["target"]["revision"]),
+                         (TEACHER.model, TEACHER.revision))
         tokens = torch.tensor([observed["prefix_tokens"] + observed["response_tokens"]])
         self.assertEqual(observed["prefix_tokens"] + observed["response_tokens"], self.result["tokens"])
         direct = scored(teacher, tokens, len(observed["prefix_tokens"]), self.source["temperature"], device="cpu")

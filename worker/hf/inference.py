@@ -4,7 +4,7 @@ import torch
 
 from worker.report import ready, result
 from worker.hf.policy import activate, read_adapter, verify as verify_adapter
-from worker.hf.model import CPU_THREADS, DEFAULT_SEED, load_model, snapshot
+from worker.hf.model import CPU_THREADS, DEFAULT_SEED, Declaration, load_model, snapshot
 from worker.hf.metrics import measure, report
 from worker.hf.score import referenced
 from worker.hf.rollout import generate
@@ -18,7 +18,7 @@ class Runtime:
     tokenizer: object
     adapter: object
     device: str
-    identity: tuple[str, str]
+    identity: Declaration
 
 
 def load(cache, adapter, *, expected, declared, emit=report, role=INFERENCE):
