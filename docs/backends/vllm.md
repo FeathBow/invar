@@ -55,6 +55,16 @@ The learner has its own assembly, format `invar-model-assembly-v4` with role `le
 
 The base identity reads all current bytes of the model state, with sixteen threads hashing independent tensor streams. It is read once when a policy is prepared or activated; that reading feeds the load, consumption and result reports of the next grant, and the monitor reads base and assembly once more at completion. A result is delivered only if that last reading matches.
 
+## Pre-quantized CUDA base
+
+`entries/prequantize.py` quantizes a pinned bf16 checkpoint once in a Hugging Face process with the vLLM operator replacements absent. It writes the packed NF4 weights and their quantization state through `save_pretrained`, saves the tokenizer, and adds `prequantized.json` (`invar-prequantized-base-v1`). The manifest binds the source model and revision, the exact quantization recipe, every checkpoint file, the tokenizer identity, the forward-weight identity, and the numerical and implementation environment of the quantizer. The output directory is prepared under a temporary name and renamed only after the manifest is complete.
+
+The Hugging Face declaration format `invar-hf-prequantized-model-v1` adds `checkpoint` to the normal model and revision fields. The vLLM launch formats `invar-vllm-prequantized-launch-v1`, `invar-vllm-prequantized-checkpoint-launch-v1` and `invar-vllm-prequantized-base-launch-v1` add the same field to the adapted, checkpoint and base forms. A relative checkpoint is resolved from the declaration file. Both loaders verify the manifest and the checkpoint's `quantization_config` before loading. Hugging Face then loads the saved packed state in pre-quantized mode; the vLLM BitsAndBytes plugin detects the checkpoint's `quant_method` and loads each saved quantization state instead of quantizing the tensor again. The original bf16 declaration and launch formats keep their on-load quantization path. The profile records `prequantized_base_sha256` and says that no quantization happened on load.
+
+```sh
+python entries/prequantize.py --cache /path/to/hf-cache --config model.json --output /path/to/prequantized
+```
+
 ## Checks at every step
 
 `worker/vllm/execution.py` enqueues the requests without running them and binds each one to its prompt, EOS and LoRA selection. The `begin` RPC installs a `Monitor` from `worker/vllm/state.py` with no permission. The core's permission arrives, the `permit` RPC rechecks the resident policies, and only then may a model step run.

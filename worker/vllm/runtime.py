@@ -6,6 +6,7 @@ from safetensors.torch import load_file
 
 from worker.batch import FORMAT, capture
 from worker.report import ready, result
+from worker.hf import prequantized
 from worker.hf.operation import described, digest as tokenizer_digest, verify
 from worker.hf.tensors import digest
 from worker.vllm.configuration import snapshot
@@ -72,7 +73,7 @@ def unadapted(engine, tokenizer, *, adapter, config):
     return runtime, observed["profile"]
 
 
-def configured(engine, tokenizer, *, directory, config, selection_factory, emit):
+def configured(engine, tokenizer, *, directory, config, selection_factory, emit, verified):
     if config.handoff is None:
         runtime, profile = unadapted(engine, tokenizer, adapter=directory, config=config)
     else:
@@ -80,13 +81,17 @@ def configured(engine, tokenizer, *, directory, config, selection_factory, emit)
         runtime = selection(engine, tokenizer, observed=observed, directory=directory, config=config,
                             selection_factory=selection_factory)
         profile = observed["profile"]
-    emit("profile", {"model": config.model, "revision": config.revision, "native": profile})
+    payload = {"model": config.model, "revision": config.revision, "native": profile}
+    if verified is not None:
+        payload["prequantized_base_sha256"] = verified
+    emit("profile", payload)
     return runtime
 
 
 @contextmanager
 def load(cache, adapter, *, config, factory, tokenizer_loader, resolve, selection_factory, measure, emit):
     path = snapshot(config, cache, resolve=resolve)
+    verified = None if config.checkpoint is None else prequantized.verify(path, config.model, config.revision)[1]
     tokenizer = tokenizer_loader(path)
     with ExitStack() as stack:
         def prepare():
@@ -94,7 +99,7 @@ def load(cache, adapter, *, config, factory, tokenizer_loader, resolve, selectio
             engine = factory(model=path, **config.arguments())
             stack.callback(engine.llm_engine.engine_core.shutdown)
             return configured(engine, tokenizer, directory=adapter, config=config,
-                              selection_factory=selection_factory, emit=emit)
+                              selection_factory=selection_factory, emit=emit, verified=verified)
 
         yield measure("load", prepare)
 

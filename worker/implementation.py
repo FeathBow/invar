@@ -36,6 +36,7 @@ NEUTRAL = {
     "hf/assembly.py": "identity computation",
     "hf/frozen.py": "identity computation",
     "hf/forward.py": "forward-weight identity computation",
+    "hf/prequantized.py": "pre-quantized checkpoint manifest validation",
     "hf/tensors.py": "identity and equality checks",
     "hf/metrics.py": "time and memory measurement",
     "hf/infer.py": "request decoding; the request is echoed in the result and checked by the core",

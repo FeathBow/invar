@@ -20,7 +20,7 @@ from worker.cohort import decode
 from worker.hf.learning import update
 from worker.tests.hf.learning import batch, make_learner
 from worker.hf import resident
-from worker.hf.model import FORMAT, adapter_state
+from worker.hf.model import Declaration, FORMAT, adapter_state
 from worker.inputs import Paths
 from worker.hf.tensors import assert_equal, digest
 from worker.hf.checkpoint import checkpoint
@@ -128,9 +128,10 @@ class InputTests(unittest.TestCase):
               mock.patch("worker.hf.model.snapshot", return_value=directory) as located,
               mock.patch("worker.hf.operation.load", return_value=tokenizer), mock.patch("worker.hf.operation.verify"),
               mock.patch("worker.hf.model.load_model", return_value="model") as loaded):
-            self.assertEqual(loader(paths, SimpleNamespace(tokenizer="t" * 64)), ("model", tokenizer, ("local-test/student", "3" * 40)))
-        self.assertEqual(located.call_args.args, (directory, ("local-test/student", "3" * 40)))
-        self.assertEqual(loaded.call_args.kwargs["identity"], ("local-test/student", "3" * 40))
+            expected = Declaration("local-test/student", "3" * 40)
+            self.assertEqual(loader(paths, SimpleNamespace(tokenizer="t" * 64)), ("model", tokenizer, expected))
+        self.assertEqual(located.call_args.args, (directory, expected))
+        self.assertEqual(loaded.call_args.kwargs["identity"], expected)
 
 if __name__ == "__main__":
     torch.set_num_threads(2)
