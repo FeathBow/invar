@@ -77,5 +77,5 @@ def read(path):
 
 def snapshot(config, cache, *, resolve):
     if config.checkpoint is not None:
-        return Path(config.checkpoint)
+        return str(Path(config.checkpoint))
     return resolve(config.model, revision=config.revision, cache_dir=cache, local_files_only=True)

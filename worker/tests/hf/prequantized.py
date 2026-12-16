@@ -46,7 +46,7 @@ class PreQuantizedDeclarationTests(unittest.TestCase):
                     self.assertEqual(value.checkpoint, str((Path(directory) / "base").resolve()))
                     self.assertEqual(native.snapshot(value, "cache",
                                                      resolve=lambda *args, **kwargs: calls.append(args)),
-                                     Path(value.checkpoint))
+                                     value.checkpoint)
             self.assertEqual(calls, [])
 
     def test_vllm_prequantized_checkpoint_keeps_its_adapter_template(self):
@@ -113,6 +113,7 @@ class PreQuantizedRoundTripTests(unittest.TestCase):
             output = root / "quantized"
             declaration = root / "model.json"
             Qwen3_5ForConditionalGeneration(config).to(torch.bfloat16).save_pretrained(source)
+            (source / "preprocessor_config.json").write_text(json.dumps({"image_processor_type": "fixture"}))
             declaration.write_text(json.dumps({"format": "invar-hf-model-v1", "model": "model",
                                                "revision": "a" * 40}))
             options = SimpleNamespace(cache=root / "cache", config=declaration, output=output)
@@ -141,6 +142,7 @@ class PreQuantizedRoundTripTests(unittest.TestCase):
                 for name, value in matmul.items():
                     setattr(torch.backends.cuda.matmul, name, value)
             self.assertTrue(output.is_dir())
+            self.assertTrue((output / "preprocessor_config.json").is_file())
             self.assertFalse((root / "quantized.partial").exists())
             self.assertEqual(result["forward_weights"], prequantized.verify(output, "model", "a" * 40)[0]["forward_weights"])
             self.assertEqual(len(result["manifest_sha256"]), 64)

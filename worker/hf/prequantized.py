@@ -10,6 +10,7 @@ from worker.cohort import fields, identity as digest_identity
 
 FORMAT = "invar-prequantized-base-v1"
 MANIFEST = "prequantized.json"
+PROCESSOR_FILES = ("preprocessor_config.json", "video_preprocessor_config.json", "processor_config.json")
 QUANTIZATION_FIELDS = ("load_in_4bit", "bnb_4bit_quant_type", "bnb_4bit_use_double_quant",
                        "bnb_4bit_compute_dtype", "bnb_4bit_quant_storage")
 EXPECTED = (True, "nf4", True, "bfloat16", "uint8")
@@ -140,6 +141,10 @@ def quantize(options):
         tokenizer_id = tokenizer_digest(tokenizer)
         measure("save", lambda: model.save_pretrained(temporary, safe_serialization=True))
         tokenizer.save_pretrained(temporary)
+        for name in PROCESSOR_FILES:
+            source_file = Path(source) / name
+            if source_file.is_file():
+                shutil.copy2(source_file, temporary / name)
         numerical = {"backend": backend.description(), "environment": environment(),
                      "device": torch.cuda.get_device_name(), "capability": list(torch.cuda.get_device_capability())}
         implementation = {"learning": current(LEARNING), "quantizer": file_digest(Path(__file__))}
